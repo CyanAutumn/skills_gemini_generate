@@ -35,12 +35,13 @@ class LoginRequired(RuntimeError):
 
 
 class BrowserSession:
-    def __init__(self, profile_dir: Path, proxy: str | None = None):
+    def __init__(self, profile_dir: Path, proxy: str | None = None, account_name: str | None = None):
         self.profile_dir = Path(profile_dir).resolve()
         self.lock = ProfileLock(self.profile_dir)
         self.context = None
         self.page = None
         self.proxy = proxy
+        self.account_name = account_name
 
     def __enter__(self):
         self.lock.__enter__()
@@ -148,14 +149,21 @@ class BrowserSession:
             if self.page is None or self.page.is_closed():
                 raise LoginRequired("浏览器窗口已关闭。请重新运行登录命令。")
             if state == "authenticated":
-                emit("authenticated", message="已确认 Gemini 登录，会话保存在本机专用浏览器目录。")
+                payload = {"message": "已确认 Gemini 登录，会话保存在本机专用浏览器目录。"}
+                if self.account_name:
+                    payload["account"] = self.account_name
+                    payload["message"] = f"已确认账号 {self.account_name} 的 Gemini 登录，会话保存在独立 userdata 目录。"
+                emit("authenticated", **payload)
                 return True
             if state == "login_required" and not notified:
-                emit(
-                    "waiting_for_login",
-                    message="请在已打开的 CloakBrowser 窗口中完成 Google 登录和验证；成功后脚本自动继续。",
-                    profile_dir=str(self.profile_dir),
-                )
+                payload = {
+                    "message": "请在已打开的 CloakBrowser 窗口中完成 Google 登录和验证；成功后脚本自动继续。",
+                    "profile_dir": str(self.profile_dir),
+                }
+                if self.account_name:
+                    payload["account"] = self.account_name
+                    payload["message"] = f"请在已打开的 CloakBrowser 窗口中完成账号 {self.account_name} 的 Google 登录和验证；成功后脚本自动继续。"
+                emit("waiting_for_login", **payload)
                 notified = True
             self.page.wait_for_timeout(1500)
         raise LoginRequired("等待登录超时。登录进度保留在专用浏览器目录中，可重新运行 login。")

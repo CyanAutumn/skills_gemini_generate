@@ -10,12 +10,13 @@
 
 | 功能 | 用法 |
 | --- | --- |
-| 登录与会话保存 | `login`，后续使用同一 profile |
-| 登录状态检查 | `status`，不提交生成请求 |
-| 文生图 | `image --prompt ...` |
-| 图生图 | `image --reference ... --prompt ...` |
-| 图生视频 | `video --reference ... --prompt ...` |
-| 固定生成工作流 | JSON 保存素材、提示词、变量与顺序步骤 |
+| 登录与多账号独立 userdata | `login`（支持 `--accounts`/`--count`/`--add`/`--interactive` 按需多账号登录） |
+| 账号池与额度管理 | `account list/use/enable/disable/reset/remove` |
+| 登录状态检查 | `status` / `status --all`，不提交生成请求 |
+| 文生图 | `image --prompt ...`（额度用完自动切换账号） |
+| 图生图 | `image --reference ... --prompt ...`（额度用完自动切换账号） |
+| 图生视频 | `video --reference ... --prompt ...`（额度用完自动切换账号） |
+| 固定生成工作流 | JSON 保存素材、提示词、变量与顺序步骤（支持跨步/步内切换账号） |
 | 本地结果查询 | `result` / `workflow result` |
 | 任务聊天补删 | `cleanup`，按任务记录定位 |
 
@@ -44,18 +45,36 @@ $cli = (Resolve-Path .\gemini-browser\scripts\gemini_browser.py).Path
 
 依赖版本固定在 [requirements.txt](gemini-browser/requirements.txt)：CloakBrowser、Playwright、Pillow 和 PyAV。首次启动可能需要下载 CloakBrowser 的浏览器程序，请保留网络连接。
 
-### 2. 首次登录
+### 2. 首次登录与按需登录多账号
+
+多账号系统为每个账号分配彼此独立的浏览器 `userdata` 目录（`<私有数据目录>/profiles/<账号名>`），账号列表与本地额度冷却状态保存在 `<私有数据目录>/accounts.json` 中（不保存密码、cookies 或邮箱）。
 
 ```powershell
+# 单账号登录（默认 default）
 & $py $cli login --timeout 900
-& $py $cli status
+
+# 一次按需登录多个命名账号（依次打开独立 userdata 窗口完成 Google 登录）
+& $py $cli login --accounts acc1,acc2,acc3 --timeout 900
+
+# 按数量按需准备多账号（跳过已登录账号）
+& $py $cli login --count 3 --skip-logged-in
+
+# 随时追加登录新账号，或进入交互式逐个按需登录
+& $py $cli login --add
+& $py $cli login --interactive
+
+# 查看本地账号池及实时浏览器登录状态
+& $py $cli account list
+& $py $cli status --all
 ```
 
-`login` 打开专用浏览器窗口。在窗口内完成 Google 登录、两步验证和必要提示，等待工具确认成功并正常关闭浏览器，登录态会保存在本机。后续命令使用同一 profile 即可复用；过期后重新运行 `login`。
+`login` 会按顺序为每个目标账号打开独立 `userdata` 浏览器窗口。在窗口内完成 Google 登录、两步验证和必要提示，等待工具确认成功并正常关闭浏览器，登录态即保存在本机该账号目录中。后续命令直接复用账号池；某个账号过期后可针对性重新 `login --account <别名>`。
+
+当多账号池中有多个启用账号时，运行 `image`、`video` 或 `workflow run`（未指定 `--account`/`--profile`）会自动开启额度切换：一旦页面提示图片或视频额度已用完，工具会先清理当前账号本次任务聊天、按媒体类型（图片/视频独立跟踪）记录冷却并自动切换到下一个可用账号的独立 `userdata` 目录继续执行。可用 `account use/enable/disable/reset/remove` 管理账号池，也可用 `--account <别名>` 固定单账号，或用 `--no-switch` / `--auto-switch` / `--quota-cooldown` 控制切换行为。
 
 `status` 会打开浏览器检查状态，不生成媒体。`auth_state` 为 `authenticated` 表示已确认登录，`login_required` 表示需要登录，`loading` 表示暂未确认。
 
-请使用本工具的独立 profile，不要直接指定日常 Chrome 的用户资料目录。同一 profile 同时只运行一个浏览器任务。profile 含敏感登录信息，不应提交到 Git 或交给其他人。
+请使用本工具的独立 `userdata` 目录，不要直接指定日常 Chrome 的用户资料目录。同一 `userdata` 目录同时只运行一个浏览器任务。profile 含敏感登录信息，不应提交到 Git 或交给其他人。
 
 如果日常访问 Gemini 需要代理，可显式指定已有代理：
 
@@ -193,7 +212,8 @@ Agent 需要访问运行本项目的电脑、Python、浏览器、素材和输�
 | 内容 | 默认位置 / 参数 |
 | --- | --- |
 | 私有数据根目录 | Windows `%LOCALAPPDATA%/GeminiBrowserSkill`；`--data-dir` 可修改 |
-| 浏览器 profile | `<私有数据目录>/profiles/default`；`--profile` 可切换名称 |
+| 多账号清单与冷却状态 | `<私有数据目录>/accounts.json`（仅本地别名与冷却时间，无凭据） |
+| 账号独立 userdata 目录 | `<私有数据目录>/profiles/<账号名>`（默认 `default`）；`--account`/`--profile` 可指定 |
 | 单媒体结果和记录 | `<项目根目录>/outputs/<媒体任务ID>/`；`--output-dir` 可修改 |
 | 工作流注册目录 | `<执行时的当前目录>/workflows/`；`--workflows-dir` 可修改 |
 | 工作流运行记录 | `outputs/workflow-runs/<工作流运行ID>/record.json` |

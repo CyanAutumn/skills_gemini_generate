@@ -136,7 +136,7 @@ python gemini-browser/scripts/gemini_browser.py workflow run cup-image --set "su
 
 ## 执行结果与精确补删
 
-`--profile`、`--data-dir`、`--output-dir`、`--proxy` 和 `--workflows-dir` 可放在相应命令层级前或后。工作流按顺序逐步执行；每一步都新建自己的聊天，下载与校验成功且聊天删除确认后，才执行下一步。任何步骤失败即停止，不自动重试、不在旧聊天中续做，保留本地记录供检查。
+`--account`、`--profile`、`--data-dir`、`--output-dir`、`--proxy` 和 `--workflows-dir` 可放在相应命令层级前或后；`workflow run` 还支持 `--auto-switch`、`--no-switch` 和 `--quota-cooldown`。工作流按顺序逐步执行；每一步都新建自己的聊天，下载与校验成功且聊天删除确认后，才执行下一步。在多账号池模式下，若预检发现某步所需媒体类型的全部启用账号均处于冷却状态，会在打开浏览器前提前报错，不浪费前序步骤额度；运行中某步遇到额度用完提示或进入下一步时当前账号对应媒体类型处于冷却状态，会自动清理聊天并切换到下一个可用账号的独立 `userdata` 目录继续执行（直接复用前序步骤已保存并校验的本地图片文件）。非额度类步骤失败仍立即停止，不自动重试、不在旧聊天中续做，保留本地记录供检查。
 
 ```powershell
 python gemini-browser/scripts/gemini_browser.py workflow result WORKFLOW_RUN_ID

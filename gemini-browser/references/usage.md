@@ -6,6 +6,8 @@
 python -m pip install -r gemini-browser/requirements.txt
 python gemini-browser/scripts/gemini_browser.py --help
 python gemini-browser/scripts/gemini_browser.py login --help
+python gemini-browser/scripts/gemini_browser.py account --help
+python gemini-browser/scripts/gemini_browser.py status --help
 python gemini-browser/scripts/gemini_browser.py image --help
 python gemini-browser/scripts/gemini_browser.py video --help
 python gemini-browser/scripts/gemini_browser.py result --help
@@ -28,16 +30,59 @@ python gemini-browser/scripts/gemini_browser.py workflow run product-demo --set 
 
 创建、列表、展示、校验、计划与 `run --dry-run` 不打开浏览器。实际运行仍需要本机文件、浏览器与登录权限；工作流固定步骤和约束，不保证每次像素相同。下面已通过的单图和单视频实测不等于完整工作流已经实测成功。
 
-## 登录与状态
+## 登录、多账号（独立 userdata）与状态
+
+多账号系统通过为每个账号分配**彼此完全隔离的本地浏览器 `userdata` 目录**实现：每个账号对应 `<data-dir>/profiles/<账号名>`，账号池清单与本地额度冷却状态保存在 `<data-dir>/accounts.json` 中（只保存本地别名、启用状态和冷却时间，绝不保存密码、cookies、邮箱或令牌）。
 
 ```powershell
-python gemini-browser/scripts/gemini_browser.py status
+# 单账号登录（默认 default，也会自动登记到多账号池）
 python gemini-browser/scripts/gemini_browser.py login --timeout 900
+
+# 一次按需登录多个命名账号（每个账号使用独立 userdata 目录，依次弹出窗口登录）
+python gemini-browser/scripts/gemini_browser.py login --accounts acc1,acc2,acc3 --timeout 900
+
+# 按需准备指定数量的账号（复用已有账号并自动补充 account-1/account-2/...）
+python gemini-browser/scripts/gemini_browser.py login --count 3 --skip-logged-in
+
+# 随时追加登录 1 个或多个新账号
+python gemini-browser/scripts/gemini_browser.py login --add
+python gemini-browser/scripts/gemini_browser.py login --add --count 2
+
+# 终端交互式按需多账号登录（每保存完一个账号询问是否继续登录下一个）
+python gemini-browser/scripts/gemini_browser.py login --interactive
+
+# 检查全部已注册账号的浏览器登录状态 / 查看本地账号池与冷却状态
+python gemini-browser/scripts/gemini_browser.py account list
+python gemini-browser/scripts/gemini_browser.py status
+python gemini-browser/scripts/gemini_browser.py status --all
 ```
 
-`login` 会启动可见浏览器。用户在窗口内完成 Google 登录、两步验证和必要提示。工具等待成功后，下次复用同一 profile。保存的是浏览器登录态，不是脚本保存的明文账号密码。
+`login` 会为每个目标账号依次启动使用独立 `userdata` 目录的可见浏览器。用户在窗口内完成 Google 登录、两步验证和必要提示，确认成功后正常关闭浏览器并登记到 `accounts.json`。保存的是各账号独立的浏览器登录态，不是脚本保存的明文账号密码。若此前已使用旧版 `default` 目录登录，首次新增其他账号时会自动把已确认的 `default` 一并纳入多账号池。
 
-Windows 默认 profile 位于 `%LOCALAPPDATA%/GeminiBrowserSkill/profiles/default`。可用 `--profile` 切换独立配置，或用 `--data-dir` 指定私有数据根目录；不要指定日常 Chrome 的配置目录。profile 包含敏感登录信息，不得上传、提交到 Git 或作为调试附件。
+### 多账号管理命令（本地操作，不打开浏览器）
+
+```powershell
+python gemini-browser/scripts/gemini_browser.py account list
+python gemini-browser/scripts/gemini_browser.py account use acc2
+python gemini-browser/scripts/gemini_browser.py account disable acc1
+python gemini-browser/scripts/gemini_browser.py account enable acc1
+python gemini-browser/scripts/gemini_browser.py account reset acc1 --media-type image
+python gemini-browser/scripts/gemini_browser.py account reset --all
+python gemini-browser/scripts/gemini_browser.py account remove acc3
+python gemini-browser/scripts/gemini_browser.py account remove acc3 --delete-profile
+```
+
+### 额度用完自动切换机制
+
+- **默认池模式**：执行 `image`、`video` 或 `workflow run` 且未指定 `--account`/`--profile` 时，默认从当前活跃账号开始；一旦页面提示图片或视频额度已用完（含提交前提示横幅/弹窗或提交后回复中的中英文限额提示，且排除文件大小、提示词长度等非额度限制），工具会：
+  1. 按单任务规则清理当前账号本次创建的聊天；
+  2. 关闭当前账号浏览器并释放其 `userdata` 目录锁；
+  3. 按媒体类型（`image` 与 `video` 分别独立记录）将该账号标记为额度冷却，并推进默认活跃账号；
+  4. 发出 `account_quota_exhausted` 与 `account_switched` 事件，打开下一个可用账号的独立 `userdata` 目录重试本次任务。
+- **固定单账号与切换控制**：显式传入 `--account NAME` 或 `--profile NAME` 时默认固定使用该账号；需要从指定账号起步且允许切换时可加 `--auto-switch`；池模式下可用 `--no-switch` 禁止自动切换。
+- **冷却时间与恢复**：默认按页面提示中的等待时间（如小时/分钟/明天）估算，或使用默认 21600 秒（6 小时）；可通过 `--quota-cooldown SECONDS` 或环境变量 `GEMINI_BROWSER_QUOTA_COOLDOWN_SECONDS` 调整。额度提前恢复后可随时用 `account reset` 清除冷却，或用 `--account NAME` 显式重试指定账号。若所有启用账号均已用完额度，工具会明确报告并停止，可运行 `login --add` 新增账号后继续。
+
+Windows 默认数据根目录位于 `%LOCALAPPDATA%/GeminiBrowserSkill`，各账号独立 `userdata` 目录位于 `<data-dir>/profiles/<账号名>`（默认账号为 `default`）。可用 `--account` / `--profile` 指定独立配置，或用 `--data-dir` 指定私有数据根目录；不要指定日常 Chrome 的配置目录。profile 包含敏感登录信息，不得上传、提交到 Git 或作为调试附件。
 
 同一用户资料目录不能同时供多个浏览器实例使用；[Playwright 官方文档](https://playwright.dev/python/docs/api/class-browsertype#browser-type-launch-persistent-context)也明确不支持自动化日常 Chrome 的默认资料目录。复制普通 Chrome 目录到专用目录也不能保证 CloakBrowser 免登录：考虑到 Windows Chrome 的[应用绑定加密](https://security.googleblog.com/2024/07/improving-security-of-chrome-cookies-on.html)，这是跨浏览器复用登录态可能失效的工程判断，仍应准备人工登录。已有 CloakBrowser 专用资料若采用本工具的 `<data-dir>/profiles/<profile>` 结构，可通过相同的 `--data-dir` 和 `--profile` 复用，先关闭占用该目录的实例。
 
@@ -89,7 +134,7 @@ python gemini-browser/scripts/gemini_browser.py video --reference "character.png
 
 每个 `image` 或 `video` 任务确认新建独立聊天；仅在已确认空白的本次专用聊天内清除残留草稿和附件，再上传本次参考图、切换图片或视频工具，发送前重查附件预览和按钮可点击状态，只提交一次。随后等待生成、原生下载并校验本地媒体，结束时删除本次聊天。不复用旧聊天继续生成或下载。输出目录默认项目的 `outputs`；页面截图、上传预览不能替代下载结果。完整成功要求媒体校验通过且 `chat_cleanup` 确认删除完成；文件已保存但删除失败时只能报告部分完成，并补删聊天。
 
-`--profile`、`--data-dir`、`--output-dir`、`--proxy` 可写在子命令前或后。后续查看结果或补删时沿用原输出目录，补删还需沿用原数据目录和 profile。`image` 默认生成等待 300 秒，`video` 默认 600 秒；连接页面、登录等待、上传、下载和清理另计，首次登录最多另外等待 900 秒。
+`--account`、`--profile`、`--data-dir`、`--output-dir`、`--proxy` 可写在子命令前或后。后续查看结果或补删时沿用原输出目录与数据目录；池模式下 `cleanup RUN_ID` 会根据任务记录自动匹配原账号及切换前未清理尝试的独立 `userdata` 目录，也可显式指定 `--account` / `--profile`。`image` 默认生成等待 300 秒，`video` 默认 600 秒；连接页面、登录等待、上传、下载和清理另计，首次登录最多另外等待 900 秒。
 
 ## 查看本地结果与补删聊天
 
@@ -110,7 +155,7 @@ python gemini-browser/scripts/gemini_browser.py cleanup RUN_ID
 
 - 等待人工操作：告诉用户浏览器中需要完成什么，并保留等待任务。
 - 登录失效：重新登录后补删原任务聊天，不恢复生成或下载。
-- 额度、账号或地区限制：说明页面实际反馈并停止，不假定固定每日次数。
+- 额度、账号或地区限制：在多账号池模式下，遇到页面明确提示图片或视频额度已用完会自动清理当前聊天并切换到下一个可用账号；全部账号额度耗尽、或遇到地区/账号权限不支持时说明页面实际反馈并停止，不假定固定每日次数。
 - 已提交但超时：保留任务 ID 并核对清理状态，不盲目再次生成；清理失败时使用 `cleanup` 补删。
 - 多条模型回复或下载目标不唯一：停止自动下载并尝试清理该任务聊天，报告实际状态。
 - 页面入口变化：依据工具反馈检查实际入口；无法定位时报告阻塞位置，不假装已提交。

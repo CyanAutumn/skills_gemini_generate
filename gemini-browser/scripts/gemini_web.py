@@ -10,6 +10,7 @@ from urllib.parse import urljoin, urlsplit
 
 from playwright.sync_api import TimeoutError as BrowserTimeoutError
 
+from account_store import QuotaExceededError
 from browser_session import GEMINI_URL, LoginRequired, emit, redact
 from local_state import utc_now, verify_image, verify_video
 
@@ -31,6 +32,32 @@ MORE = re.compile(r"more|更多选项|更多選項|更多", re.I)
 MISSING_CHAT = re.compile(
     r"(?:对话|聊天|對話|conversation|chat).{0,100}(?:不存在|已被删除|已刪除|does(?:n['’]t| not) exist|has been deleted|not found)", re.I
 )
+NON_QUOTA_LIMIT = re.compile(
+    r"file size|maximum size|size limit|character limit|prompt length|too long|"
+    r"too many files|attachment limit|max(?:imum)? \d+ (?:files?|images?)|"
+    r"文件大小|体积过大|體積過大|字数|字數|字符(?:数)?(?:上限|限制)|提示词过长|提示詞過長|附件数量|附件數量|最多上传|最多上傳",
+    re.I,
+)
+QUOTA_EXCEEDED = re.compile(
+    r"limit (?:has been )?reached|reached (?:your |the )?.{0,60}limit|"
+    r"exceeded (?:your |the )?.{0,45}(?:limit|quota)|"
+    r"quota.{0,30}(?:exceeded|reached|exhausted|used up|limit)|"
+    r"out of (?:image |video |daily |monthly )?(?:generations|credits|quota)|"
+    r"no (?:more )?(?:image |video |daily |monthly )?(?:generations|credits|quota).{0,20}(?:left|remaining)|"
+    r"used (?:up )?all (?:of )?(?:your )?.{0,30}(?:generations|credits|quota|limit)|"
+    r"(?:daily |monthly |generation |usage |image |video )?limit.{0,45}(?:try again|reset|tomorrow|later|upgrade)|"
+    r"try again tomorrow|come back tomorrow|"
+    r"you can (?:create|generate) more (?:images|videos) (?:after|at|tomorrow|on)|"
+    r"too many (?:image |video )?(?:requests|generations)|"
+    r"(?:已达|达到|已达到|已達|達到|超出|超过|超過).{0,40}(?:上限|限额|限額|额度|額度|配额|配額)|"
+    r"(?:次数|次數|额度|額度|配额|配額|生成次数|生成次數|点数|點數|积分|積分|用量).{0,25}"
+    r"(?:已?用完|已?耗尽|已?耗盡|已?用尽|已?用盡|不足|已?达上限|已?達上限|已满|已滿)|"
+    r"(?:没有|沒有|无|無)(?:更多|剩余|剩餘).{0,20}(?:次数|次數|额度|額度|配额|配額|生成次数|生成次數|点数|點數)|"
+    r"(?:今日|今天|当日|當日|本月).{0,25}(?:生成|图片|圖片|图像|圖像|视频|視頻|影片).{0,25}(?:上限|限额|限額|已满|已滿|用完)|"
+    r"(?:明天|明日|次日).{0,10}(?:再试|再試|重试|重試)|"
+    r"(?:额度|額度|限额|限額|上限|次数|次數).{0,20}(?:将于|將於|将在|將在).{0,30}(?:重置|重設|恢复|恢復)",
+    re.I,
+)
 BLOCKED = re.compile(
     r"limit (?:has been )?reached|reached (?:your |the )?.{0,45}limit|"
     r"out of (?:image |daily )?(?:generations|credits)|try again tomorrow|"
@@ -39,6 +66,39 @@ BLOCKED = re.compile(
     r"(?:已达|达到|超出).{0,35}(?:上限|限额)|(?:次数|额度).{0,20}(?:用完|耗尽)|"
     r"(?:无法|不能|暂不支持).{0,15}(?:生成图片|生成图像|生成视频|制作视频)", re.I
 )
+
+
+def is_quota_exceeded(text: str | None) -> bool:
+    if not text:
+        return False
+    return bool(QUOTA_EXCEEDED.search(text) and not NON_QUOTA_LIMIT.search(text))
+
+
+def _safe_quota_text(text: str) -> str:
+    redacted = redact(text)
+    if redacted == "Google Account [redacted]":
+        return "当前账号额度已达上限（原文含账号标识已脱敏）"
+    return redacted
+
+
+def _match_notice_text(text: str, *, quota_only: bool = False) -> tuple[str, str] | None:
+    if not text:
+        return None
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    collapsed = " ".join(lines)
+    for line in lines:
+        if is_quota_exceeded(line):
+            return ("quota", _safe_quota_text(line))
+    if collapsed and is_quota_exceeded(collapsed):
+        return ("quota", _safe_quota_text(collapsed))
+    if quota_only:
+        return None
+    for line in lines:
+        if BLOCKED.search(line) and not NON_QUOTA_LIMIT.search(line):
+            return ("blocked", redact(line))
+    if collapsed and BLOCKED.search(collapsed) and not NON_QUOTA_LIMIT.search(collapsed):
+        return ("blocked", redact(collapsed))
+    return None
 
 
 class GenerationTimeout(RuntimeError):
@@ -215,6 +275,9 @@ class GeminiImages:
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline:
             self._accept_video_intro()
+            quota_reason = self._blocked_reason(include_responses=False, quota_only=True)
+            if quota_reason:
+                raise QuotaExceededError("Gemini 页面反馈：" + quota_reason, reason=quota_reason)
             send = self._control(SEND)
             expected = getattr(self, "_uploaded_reference_count", 0)
             if (send is not None and send.is_enabled()
@@ -249,7 +312,7 @@ class GeminiImages:
         # Capture once, only after a verified fresh-chat submission. Never replace
         # the owned URL if somebody navigates to a different conversation.
         if (record.get("new_chat_verified") and not record.get("chat_url")
-                and record.get("status") in {"submitting", "submitted", "downloading", "download_failed", "timed_out", "blocked"}
+                and record.get("status") in {"submitting", "submitted", "downloading", "download_failed", "timed_out", "blocked", "quota_exceeded"}
                 and self._is_chat_url(self.page.url) and self._prompt_matches(record)):
             record["chat_url"] = self.page.url
             self.store.save(record)
@@ -318,6 +381,18 @@ class GeminiImages:
     def _image_sources(self):
         return set(self.page.locator("img").evaluate_all("els => els.map(e => e.currentSrc || e.src)"))
 
+    def _check_pre_submit_quota(self, record):
+        reason = self._blocked_reason(include_responses=False, quota_only=True)
+        if reason:
+            record["status"] = "quota_exceeded"
+            record["error"] = reason
+            self.store.save(record)
+            raise QuotaExceededError(
+                "Gemini 页面反馈：" + reason,
+                reason=reason,
+                media_type=record.get("media_type"),
+            )
+
     def generate(self, record, timeout):
         failure = None
         try:
@@ -327,12 +402,14 @@ class GeminiImages:
                 raise ValueError("任务媒体类型只能是 image 或 video。")
             if media_type == "video" and not record.get("references"):
                 raise ValueError("图生视频任务必须提供参考图片。")
+            self._check_pre_submit_quota(record)
             # Upload on the fresh composer before changing tools. Current Gemini
             # keeps references when switching image/video tools, and readiness is
             # checked again before sending to catch a layout that clears them.
             self._upload_references(record)
             mode = self._select_video_mode() if media_type == "video" else self._select_image_mode()
             record["video_mode" if media_type == "video" else "image_mode"] = mode
+            self._check_pre_submit_quota(record)
             if self.page.locator('user-query, model-response, [data-message-author-role]').count():
                 raise RuntimeError("切换生成模式后不是空白聊天，已停止提交。")
             editor = self._editor()
@@ -381,7 +458,7 @@ class GeminiImages:
         try:
             self._remember_url(record)
             if not record.get("chat_url"):
-                if (record.get("status") in {"prepared", "waiting_for_login", "failed_before_submit"}
+                if (record.get("status") in {"prepared", "waiting_for_login", "failed_before_submit", "quota_exceeded"}
                         and not record.get("submission_attempted") and not record.get("submitted_prompt")):
                     record["chat_cleanup"] = {"status": "not_created", "updated_at": utc_now()}
                     self.store.save(record)
@@ -560,12 +637,28 @@ class GeminiImages:
                 candidates.append((video, info["src"]))
         return candidates
 
-    def _blocked_reason(self):
-        responses = self.page.locator('model-response, [data-message-author-role="assistant"], [role="alert"]')
-        text = "\n".join(x.inner_text() for x in responses.all() if x.is_visible())
-        for line in text.splitlines():
-            if BLOCKED.search(line):
-                return redact(line.strip())
+    def _blocked_reason(self, *, include_responses: bool = True, quota_only: bool = False):
+        self._last_block_kind = None
+        selector = (
+            'model-response, [data-message-author-role="assistant"], '
+            '[role="alert"], [role="status"], mat-snack-bar-container, [role="dialog"]'
+            if include_responses
+            else '[role="alert"], [role="status"], mat-snack-bar-container, [role="dialog"]'
+        )
+        elements = self.page.locator(selector)
+        texts = [x.inner_text() for x in elements.all() if x.is_visible()]
+        for text in texts:
+            matched = _match_notice_text(text, quota_only=True)
+            if matched:
+                self._last_block_kind = matched[0]
+                return matched[1]
+        if quota_only:
+            return None
+        for text in texts:
+            matched = _match_notice_text(text, quota_only=False)
+            if matched:
+                self._last_block_kind = matched[0]
+                return matched[1]
         return None
 
     def _wait_and_download(self, record, timeout, baseline):
@@ -579,8 +672,18 @@ class GeminiImages:
                 raise LoginRequired("会话已失效；本任务停止，登录后可用 cleanup 补删任务聊天。")
             if record.get("chat_url") and not self._same_chat(self.page.url, record["chat_url"]):
                 raise RuntimeError("当前页面已离开本任务聊天，停止生成等待。")
+            self._last_block_kind = None
             blocked = self._blocked_reason()
             if blocked:
+                if self._last_block_kind == "quota" or is_quota_exceeded(blocked):
+                    record["status"] = "quota_exceeded"
+                    record["error"] = blocked
+                    self.store.save(record)
+                    raise QuotaExceededError(
+                        "Gemini 页面反馈：" + blocked,
+                        reason=blocked,
+                        media_type=record.get("media_type"),
+                    )
                 record["status"] = "blocked"
                 record["error"] = blocked
                 self.store.save(record)
@@ -686,6 +789,8 @@ class GeminiImages:
             record["error"] = redact(str(exc))
             if isinstance(exc, LoginRequired):
                 record["status"] = "waiting_for_login"
+            elif isinstance(exc, QuotaExceededError):
+                record["status"] = "quota_exceeded"
             elif record["status"] in {"prepared", "waiting_for_login"}:
                 record["status"] = "failed_before_submit"
             self.store.save(record)

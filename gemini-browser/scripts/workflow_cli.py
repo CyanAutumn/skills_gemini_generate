@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from account_store import AccountStore
 from browser_session import emit, redact
 
 
-def add_workflow_commands(parser, common):
+def add_workflow_commands(parser, common, *, add_switch_options=None):
     commands = parser.add_subparsers(dest="workflow_command", required=True)
     create = commands.add_parser("create", help="打包固定素材与提示词，创建命名工作流")
     common(create)
@@ -38,6 +39,8 @@ def add_workflow_commands(parser, common):
             command.add_argument("--params-file", type=Path, help="UTF-8 JSON 参数，--set 可覆盖")
         if action == "run":
             command.add_argument("--dry-run", action="store_true", help="仅预检与预览，不生成媒体")
+            if add_switch_options is not None:
+                add_switch_options(command)
     result = commands.add_parser("result", help="本地查看运行记录并复验已保存媒体")
     common(result)
     result.add_argument("run_id")
@@ -122,8 +125,22 @@ def execute_workflow_command(args):
                 emit("workflow_plan", dry_run=True, plan=definition.plan(_parameters(args)))
             else:
                 from workflow_runner import WorkflowRunner
-                profile = args.data_dir / "profiles" / args.profile
-                runner = WorkflowRunner(definition, args.output_dir, profile, proxy=args.proxy)
+                account_store = AccountStore(args.data_dir)
+                pinned = args.account if getattr(args, "account", None) is not None else (
+                    args.profile if getattr(args, "profile_explicit", False) else None
+                )
+                allow_switch = (
+                    False if getattr(args, "no_switch", False)
+                    else (True if getattr(args, "auto_switch", False) else pinned is None)
+                )
+                initial_account = pinned or account_store.default_account_name()
+                profile = account_store.profile_dir(initial_account)
+                runner = WorkflowRunner(
+                    definition, args.output_dir, profile, proxy=args.proxy,
+                    account_store=account_store, account_name=pinned,
+                    allow_account_switch=allow_switch,
+                    quota_cooldown=getattr(args, "quota_cooldown", None),
+                )
                 runner.run(_parameters(args))
         return 0
     except KeyboardInterrupt:
