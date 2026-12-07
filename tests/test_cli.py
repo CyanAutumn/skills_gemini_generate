@@ -16,7 +16,8 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "gemini-browser" / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import gemini_browser
-from local_state import RunStore, verify_image
+from browser_smoke import video_fixture_bytes
+from local_state import RunStore, verify_image, verify_video
 
 
 class CLITests(unittest.TestCase):
@@ -77,6 +78,17 @@ class CLITests(unittest.TestCase):
             with self.assertRaises(SystemExit) as raised:
                 gemini_browser.parser_for_cli().parse_args(["resume", "old-run"])
         self.assertEqual(raised.exception.code, 2)
+
+    def test_workflow_command_and_workflows_dir_have_been_removed(self):
+        for argv in [
+            ["workflow", "list"],
+            ["--workflows-dir", "workflows", "status"],
+        ]:
+            with self.subTest(argv=argv):
+                with patch("sys.stderr", new=io.StringIO()):
+                    with self.assertRaises(SystemExit) as raised:
+                        gemini_browser.parser_for_cli().parse_args(argv)
+                self.assertEqual(raised.exception.code, 2)
 
     def test_result_validates_local_files_without_profile_or_browser(self):
         record = self.saved_image_record(status="failed", profile=self.root / "other-profile")
@@ -380,6 +392,117 @@ class CLITests(unittest.TestCase):
         self.assertEqual(RunStore(self.output_dir).load(run_id)["status"], "submitted")
         driver.return_value.generate.assert_called_once()
         factory.return_value.__exit__.assert_called_once()
+
+    def test_save_as_rejects_existing_directory_before_browser_or_task_creation(self):
+        existing_dir = self.root / "target-folder"
+        existing_dir.mkdir()
+        reference = self.root / "ref.png"
+        Image.new("RGB", (24, 24), "green").save(reference)
+        for command, extra in [
+            ("image", ["--prompt", "画一只猫"]),
+            ("video", ["--prompt", "猫动起来", "--reference", str(reference)]),
+        ]:
+            with self.subTest(command=command):
+                factory = MagicMock()
+                with patch("sys.stderr", new=io.StringIO()):
+                    with self.assertRaises(SystemExit) as raised:
+                        self.invoke(
+                            [*self.options, command, *extra, "--save-as", str(existing_dir)],
+                            session_factory=factory,
+                        )
+                self.assertEqual(raised.exception.code, 2)
+                factory.assert_not_called()
+                self.assertFalse(self.output_dir.exists())
+
+    def test_image_save_as_copies_png_and_converts_jpeg_to_png_atomically(self):
+        for src_ext, src_fmt, dst_name, expected_fmt, expect_same_hash in [
+            (".png", "PNG", "立绘-正.png", "PNG", True),
+            (".jpg", "JPEG", "三视图-像素.png", "PNG", False),
+        ]:
+            with self.subTest(src_fmt=src_fmt, dst_name=dst_name):
+                driver = MagicMock()
+
+                def fake_generate(record, timeout):
+                    run_dir = RunStore(self.output_dir).path_for(record["id"]).parent
+                    generated = run_dir / f"image{src_ext}"
+                    Image.new("RGB", (40, 30), "lime").save(generated, format=src_fmt)
+                    record.update(
+                        status="succeeded",
+                        files=[verify_image(generated)],
+                        chat_cleanup={"status": "deleted"},
+                    )
+                    RunStore(self.output_dir).save(record)
+
+                driver.return_value.generate.side_effect = fake_generate
+                target_file = self.root / "僵尸-喷吐" / dst_name
+                result, _, _, events = self.invoke(
+                    [*self.options, "image", "--prompt", "像素角色", "--save-as", str(target_file)],
+                    driver_class=driver,
+                )
+                self.assertEqual(result, 0)
+                self.assertTrue(target_file.is_file())
+                verified = verify_image(target_file)
+                self.assertEqual(verified["format"], expected_fmt)
+                self.assertEqual((verified["width"], verified["height"]), (40, 30))
+
+                run_id = [c.kwargs["run_id"] for c in events.call_args_list if c.args[0] == "run_created"][0]
+                saved_record = RunStore(self.output_dir).load(run_id)
+                self.assertEqual(Path(saved_record["saved_as"]["path"]).resolve(), target_file.resolve())
+                self.assertEqual(saved_record["saved_as"]["format"], expected_fmt)
+                if expect_same_hash:
+                    self.assertEqual(saved_record["saved_as"]["sha256"], saved_record["files"][0]["sha256"])
+                    self.assertNotIn("converted_from", saved_record["saved_as"])
+                else:
+                    self.assertEqual(saved_record["saved_as"]["converted_from"], "JPEG")
+                    self.assertEqual(saved_record["files"][0]["format"], "JPEG")
+
+                saved_events = [c for c in events.call_args_list if c.args[0] == "saved_as"]
+                self.assertEqual(len(saved_events), 1)
+                self.assertEqual(Path(saved_events[0].kwargs["path"]).resolve(), target_file.resolve())
+
+                # Local result query reports saved_as metadata while validating canonical output.
+                res_code, res_factory, _, res_events = self.invoke([*self.options, "result", run_id])
+                self.assertEqual(res_code, 0)
+                res_factory.assert_not_called()
+                self.assertEqual(res_events.call_args.kwargs["saved_as"], saved_record["saved_as"])
+
+    def test_video_save_as_copies_verified_video_and_handles_cleanup_failure(self):
+        reference = self.root / "三视图-像素.png"
+        Image.new("RGB", (32, 32), "lime").save(reference)
+        mp4_bytes = video_fixture_bytes()
+        driver = MagicMock()
+
+        def fake_video_with_cleanup_failure(record, timeout):
+            run_dir = RunStore(self.output_dir).path_for(record["id"]).parent
+            generated = run_dir / "video.mp4"
+            generated.write_bytes(mp4_bytes)
+            record.update(
+                status="succeeded",
+                files=[verify_video(generated)],
+                chat_cleanup={"status": "failed"},
+            )
+            RunStore(self.output_dir).save(record)
+            raise RuntimeError("video saved but chat cleanup failed")
+
+        driver.return_value.generate.side_effect = fake_video_with_cleanup_failure
+        target_video = self.root / "僵尸-喷吐" / "行走视频.mp4"
+        result, _, _, events = self.invoke(
+            [
+                *self.options, "video",
+                "--reference", str(reference),
+                "--prompt", "原地行走循环",
+                "--save-as", str(target_video),
+            ],
+            driver_class=driver,
+        )
+        # Exit code remains 1 because cleanup failed, while the verified target video is already saved.
+        self.assertEqual(result, 1)
+        self.assertTrue(target_video.is_file())
+        verified = verify_video(target_video)
+        run_id = [c.kwargs["run_id"] for c in events.call_args_list if c.args[0] == "run_created"][0]
+        restored = RunStore(self.output_dir).load(run_id)
+        self.assertEqual(verified["sha256"], restored["files"][0]["sha256"])
+        self.assertEqual(Path(restored["saved_as"]["path"]).resolve(), target_video.resolve())
 
 
 if __name__ == "__main__":

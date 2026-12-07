@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import shutil
 import tempfile
 import threading
 import uuid
@@ -356,3 +357,74 @@ def verify_saved_files(files: list[dict[str, Any]], media_type: str) -> list[dic
             raise ValueError(f"本地文件已改变：{Path(file['path']).name}")
         checked_files.append(checked)
     return checked_files
+
+
+_IMAGE_SAVE_FORMATS = {
+    ".png": "PNG",
+    ".jpg": "JPEG",
+    ".jpeg": "JPEG",
+    ".jfif": "JPEG",
+    ".webp": "WEBP",
+    ".gif": "GIF",
+}
+
+
+def save_media_copy(
+    source_path: str | os.PathLike[str],
+    destination_path: str | os.PathLike[str],
+    media_type: str,
+) -> dict[str, Any]:
+    """Atomically save a verified media copy to destination_path.
+
+    Images are transcoded via Pillow when the destination extension explicitly
+    requests a different supported image format (e.g. Gemini JPEG -> .png);
+    otherwise an atomic byte-exact copy is performed and verified.
+    """
+    media = media_type.strip().lower()
+    if media not in {"image", "video"}:
+        raise ValueError("media_type 只能是 image 或 video")
+    src = Path(source_path).expanduser().resolve()
+    dst = Path(destination_path).expanduser().resolve()
+    if dst.exists() and dst.is_dir():
+        raise ValueError(f"--save-as 不能指向已存在的目录：{dst}")
+    src_info = verify_media(src, media)
+    if src == dst:
+        return src_info
+
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    requested_format = _IMAGE_SAVE_FORMATS.get(dst.suffix.lower()) if media == "image" else None
+    transcode = bool(requested_format and requested_format != src_info["format"])
+    temp_path: Path | None = None
+    try:
+        fd, temp_name = tempfile.mkstemp(
+            dir=dst.parent,
+            prefix=f".{dst.name}.",
+            suffix=dst.suffix or ".tmp",
+        )
+        os.close(fd)
+        temp_path = Path(temp_name)
+        if transcode:
+            with Image.open(src) as img:
+                img.load()
+                if requested_format == "JPEG" and img.mode not in ("RGB", "L"):
+                    img = img.convert("RGB")
+                save_kwargs = {"quality": 95} if requested_format == "JPEG" else {}
+                img.save(temp_path, format=requested_format, **save_kwargs)
+            saved_info = verify_media(temp_path, "image")
+        else:
+            shutil.copyfile(src, temp_path)
+            saved_info = verify_media(temp_path, media)
+            if saved_info["sha256"] != src_info["sha256"]:
+                raise ValueError("目标文件复制校验摘要不一致，已中止写入")
+        os.replace(temp_path, dst)
+        temp_path = None
+        saved_info["path"] = str(dst)
+        if transcode:
+            saved_info["converted_from"] = src_info["format"]
+        return saved_info
+    finally:
+        if temp_path is not None:
+            try:
+                temp_path.unlink()
+            except FileNotFoundError:
+                pass

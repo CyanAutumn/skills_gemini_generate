@@ -1,4 +1,4 @@
 interface:
-  display_name: "Gemini 网页生成与固定工作流"
-  short_description: "支持独立 userdata 多账号按需登录与额度自动切换的图片、视频生成与固定工作流，每步下载校验后删除本次独立聊天"
-  default_prompt: "使用 $gemini-browser 把我的提示词、参考图和生成步骤整理为固定工作流，先检查执行计划，再按参数运行。"
+  display_name: "Gemini 网页生成与模板文件夹"
+  short_description: "支持独立 userdata 多账号按需登录与额度自动切换的 Gemini 图片、视频生成，以及基于模板文件夹（Readme.txt + 附件）到目标文件夹的直观套图/动画生成"
+  default_prompt: "使用 $gemini-browser 按我指定的模板文件夹（读取其中的 Readme.txt 与参考附件），为目标文件夹生成全套图片与视频并平铺保存。"

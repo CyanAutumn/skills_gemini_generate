@@ -16,7 +16,15 @@ from account_store import (
     validate_account_name,
 )
 from browser_session import BrowserSession, LoginRequired, emit, redact
-from local_state import RunStore, default_data_dir, utc_now, verify_image, verify_saved_files, write_json
+from local_state import (
+    RunStore,
+    default_data_dir,
+    save_media_copy,
+    utc_now,
+    verify_image,
+    verify_saved_files,
+    write_json,
+)
 from playwright.sync_api import Error as BrowserError
 
 
@@ -44,9 +52,6 @@ def common(parser, *, root=False):
                         help="图片、视频及任务记录输出目录")
     parser.add_argument("--proxy", default=os.environ.get("GEMINI_BROWSER_PROXY") if root else argparse.SUPPRESS,
                         help="仅本浏览器使用的代理地址，也可设置 GEMINI_BROWSER_PROXY")
-    parser.add_argument("--workflows-dir", type=Path,
-                        default=Path.cwd() / "workflows" if root else argparse.SUPPRESS,
-                        help="工作流库，默认当前工作目录的 workflows")
 
 
 def add_switch_options(parser):
@@ -104,6 +109,8 @@ def parser_for_cli():
                                 required=require_reference, help="参考图片路径，可重复指定")
         generation.add_argument("--timeout", type=float, default=default_timeout,
                                 help="生成等待秒数；登录等待另计")
+        generation.add_argument("--save-as", type=Path, default=None,
+                                help="校验通过后另存为指定文件路径（如目标角色文件夹内），仍保留 outputs 任务记录")
         add_switch_options(generation)
 
     result = commands.add_parser("result", help="仅校验已有任务的本地图片或视频，不打开浏览器")
@@ -114,10 +121,6 @@ def parser_for_cli():
     common(cleanup)
     cleanup.add_argument("run_id")
 
-    workflow = commands.add_parser("workflow", help="创建、预览和执行固定参考图工作流")
-    common(workflow)
-    from workflow_cli import add_workflow_commands
-    add_workflow_commands(workflow, common, add_switch_options=add_switch_options)
     return parser
 
 
@@ -436,6 +439,18 @@ def _execute_cleanup(args, store: RunStore, record: dict, account_store: Account
     return 0
 
 
+def _persist_save_as(args, store: RunStore, record: dict) -> dict | None:
+    save_as = getattr(args, "save_as", None)
+    if save_as is None or record.get("status") != "succeeded" or not record.get("files"):
+        return None
+    source = record["files"][0]["path"]
+    saved_info = save_media_copy(source, save_as, args.command)
+    record["saved_as"] = saved_info
+    store.save(record)
+    emit("saved_as", run_id=record["id"], source=source, **saved_info)
+    return saved_info
+
+
 def _execute_generation(args, store: RunStore, record: dict, candidates: list[str],
                         account_store: AccountStore, *, allow_switch: bool) -> int:
     import gemini_web
@@ -495,7 +510,16 @@ def _execute_generation(args, store: RunStore, record: dict, candidates: list[st
                 media_type=args.command,
                 tried_accounts=tried,
             ) from quota_exc
+        except Exception:
+            if getattr(args, "save_as", None) is not None and record.get("status") == "succeeded" and record.get("files"):
+                try:
+                    _persist_save_as(args, store, record)
+                except Exception as save_exc:
+                    record["save_as_error"] = redact(str(save_exc))[:1000]
+                    store.save(record)
+            raise
 
+        _persist_save_as(args, store, record)
         account_store.mark_used(account_name, args.command, set_active=allow_switch)
         leftover = _uncleaned_attempts(record)
         if leftover:
@@ -557,11 +581,7 @@ def main(argv=None):
 
     args.data_dir = args.data_dir.expanduser().resolve()
     args.output_dir = args.output_dir.expanduser().resolve()
-    args.workflows_dir = args.workflows_dir.expanduser().resolve()
 
-    if args.command == "workflow":
-        from workflow_cli import execute_workflow_command
-        return execute_workflow_command(args)
     if args.command == "account":
         from account_cli import execute_account_command
         return execute_account_command(args)
@@ -585,6 +605,8 @@ def main(argv=None):
                 extra["account"] = record["account"]
             if record.get("attempts"):
                 extra["attempts"] = record["attempts"]
+            if record.get("saved_as"):
+                extra["saved_as"] = record["saved_as"]
             emit("result", run_id=record["id"], files=files,
                  media_type=media_type, status=record["status"],
                  chat_cleanup=record.get("chat_cleanup"), local_only=True, **extra)
@@ -594,6 +616,10 @@ def main(argv=None):
             return _execute_cleanup(args, store, record, account_store)
 
         # image / video generation
+        if args.save_as is not None:
+            args.save_as = args.save_as.expanduser().resolve()
+            if args.save_as.exists() and args.save_as.is_dir():
+                parser.error(f"--save-as 不能指向已存在的目录：{args.save_as}")
         prompt = args.prompt if args.prompt is not None else args.prompt_file.read_text(encoding="utf-8-sig")
         prompt = prompt.strip()
         if not prompt:
@@ -610,6 +636,8 @@ def main(argv=None):
         record["references"] = references
         record["media_type"] = args.command
         record["account"] = initial_account
+        if args.save_as is not None:
+            record["requested_save_as"] = str(args.save_as)
         store.save(record)
         emit("run_created", run_id=record["id"], record=str(store.path_for(record["id"])),
              account=initial_account, auto_switch=allow_switch)

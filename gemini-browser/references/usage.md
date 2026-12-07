@@ -12,23 +12,18 @@ python gemini-browser/scripts/gemini_browser.py image --help
 python gemini-browser/scripts/gemini_browser.py video --help
 python gemini-browser/scripts/gemini_browser.py result --help
 python gemini-browser/scripts/gemini_browser.py cleanup --help
-python gemini-browser/scripts/gemini_browser.py workflow --help
 ```
 
-## 创建和调用固定工作流
+## 模板文件夹模式
 
-需要保存固定提示词、素材、变量及顺序步骤时，读取 [工作流说明](workflows.md)。提供的 [product-demo 示例](../examples/workflows/product-demo/workflow.json)依次执行图生图和图生视频，第二步引用第一步的图片；先通过本地校验与计划，再运行：
+需要复用多步生图/生视频流程（例如按一套已做好的角色资产目录复刻新角色全套贴图与动画）时，读取 [模板文件夹模式说明](template-folders.md)。项目自带示例模板目录 [template-demo](../examples/template-demo/Readme.txt)。
 
-```powershell
-python gemini-browser/scripts/gemini_browser.py workflow create product-demo --spec gemini-browser/examples/workflows/product-demo/workflow.json
-python gemini-browser/scripts/gemini_browser.py workflow validate product-demo
-python gemini-browser/scripts/gemini_browser.py workflow plan product-demo --set "subject=陶瓷咖啡杯"
-python gemini-browser/scripts/gemini_browser.py workflow run product-demo --set "subject=陶瓷咖啡杯"
-```
+用法非常直观：无需写 JSON 或注册工作流，使用时直接向 Agent 指定：
 
-默认工作流注册目录是当前工作目录下的 `workflows`，可用 `--workflows-dir` 指定。创建会复制提示词和素材，形成可搬移的包；同名流程已存在时不会覆盖。`workflow result RUN_ID` 只查询本地工作流结果。详细变量规则、完整规范、便捷创建及步骤补删方法见工作流说明。
+- **模板文件夹**：内含 `Readme.txt` 以及固定风格参考图、分步 `.txt` 提示词等附件；
+- **目标文件夹**：可以是空文件夹、仅含初始种子图（如 `立绘.jfif`），或已有部分产物用于断点续跑。
 
-创建、列表、展示、校验、计划与 `run --dry-run` 不打开浏览器。实际运行仍需要本机文件、浏览器与登录权限；工作流固定步骤和约束，不保证每次像素相同。下面已通过的单图和单视频实测不等于完整工作流已经实测成功。
+Agent 会先读取模板文件夹的 `Readme.txt` 和相关附件，核对目标文件夹状态后，逐步骤调用单任务 `image` / `video --save-as "<目标文件夹>\<约定文件名>"`，每步校验并确认删除聊天后进入下一步。详细规则、路径覆盖与 `Readme.txt` 编写范例见 [模板文件夹模式说明](template-folders.md)。
 
 ## 登录、多账号（独立 userdata）与状态
 
@@ -74,7 +69,7 @@ python gemini-browser/scripts/gemini_browser.py account remove acc3 --delete-pro
 
 ### 额度用完自动切换机制
 
-- **默认池模式**：执行 `image`、`video` 或 `workflow run` 且未指定 `--account`/`--profile` 时，默认从当前活跃账号开始；一旦页面提示图片或视频额度已用完（含提交前提示横幅/弹窗或提交后回复中的中英文限额提示，且排除文件大小、提示词长度等非额度限制），工具会：
+- **默认池模式**：执行 `image` 或 `video` 且未指定 `--account`/`--profile` 时，默认从当前活跃账号开始；一旦页面提示图片或视频额度已用完（含提交前提示横幅/弹窗或提交后回复中的中英文限额提示，且排除文件大小、提示词长度等非额度限制），工具会：
   1. 按单任务规则清理当前账号本次创建的聊天；
   2. 关闭当前账号浏览器并释放其 `userdata` 目录锁；
   3. 按媒体类型（`image` 与 `video` 分别独立记录）将该账号标记为额度冷却，并推进默认活跃账号；
@@ -114,8 +109,10 @@ python gemini-browser/scripts/gemini_browser.py image --prompt-file prompt.txt -
 
 ```powershell
 python gemini-browser/scripts/gemini_browser.py image --reference "reference.png" --prompt "保留参考图的角色与构图，改成柔和的水彩风格"
-python gemini-browser/scripts/gemini_browser.py image --reference "character.png" --reference "scene.jpg" --prompt-file prompt.txt
+python gemini-browser/scripts/gemini_browser.py image --reference "character.png" --reference "scene.jpg" --prompt-file prompt.txt --save-as "D:\assets\hero\立绘-正.png"
 ```
+
+`--save-as` 为可选参数：在 `outputs/<run_id>/` 完成原生下载和校验后，会将结果原子写入目标文件路径（图片若目标扩展名与源格式不同，例如 Gemini 下载 JPEG 而目标为 `.png`，会自动无损转码并再次校验），同时保留 `outputs/<run_id>/` 记录供 `result` 与 `cleanup` 使用。
 
 ## 图生视频
 
@@ -123,7 +120,7 @@ python gemini-browser/scripts/gemini_browser.py image --reference "character.png
 
 ```powershell
 python gemini-browser/scripts/gemini_browser.py video --reference "reference.png" --prompt "让参考图中的猫轻轻转头，窗外叶片随风摇动，镜头缓慢推进，保持原有水彩风格" --timeout 600
-python gemini-browser/scripts/gemini_browser.py video --reference "character.png" --reference "scene.jpg" --prompt-file video-prompt.txt
+python gemini-browser/scripts/gemini_browser.py video --reference "character.png" --reference "scene.jpg" --prompt-file video-prompt.txt --save-as "D:\assets\hero\行走视频.mp4"
 ```
 
 实际顺序是新建聊天、先上传参考图、再选择可用的视频工具；首次使用可能出现 Omni 介绍弹窗，需处理当前可见弹窗后继续。发送前重新检查附件预览完整，并执行不触发提交的可点击检查（trial），确认发送按钮无遮挡后只提交一次。未找到视频工具入口时，可使用明确的视频提示词请求生成，但普通文字回复、静态图片或参考图预览都不能算视频成功。视频通过网页原生下载项保存，部分界面位于 Share → Download video；只保存本地文件，不发布到其他平台。

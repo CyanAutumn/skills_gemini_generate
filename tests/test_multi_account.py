@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import copy
 import io
-import os
 import sys
 import tempfile
 import types
@@ -22,7 +20,6 @@ sys.path.insert(0, str(SCRIPTS))
 import account_cli
 import gemini_browser
 import gemini_web
-import workflow_runner
 from account_store import (
     AccountError,
     AccountStore,
@@ -31,10 +28,7 @@ from account_store import (
     estimate_cooldown_seconds,
     validate_account_name,
 )
-from browser_smoke import video_fixture_bytes
-from local_state import ProfileLock, RunStore, read_json, verify_image, verify_media, write_json
-from workflow_config import WorkflowStore
-from workflow_runner import WorkflowRunner
+from local_state import ProfileLock, RunStore, verify_image, write_json
 
 
 class AccountStoreTests(unittest.TestCase):
@@ -595,129 +589,6 @@ class MultiAccountCLITests(unittest.TestCase):
         restored = RunStore(self.output_dir).load(run_id)
         self.assertEqual(restored["attempts"][0]["chat_cleanup"]["status"], "deleted")
         self.assertNotIn("uncleaned_attempts", restored["chat_cleanup"])
-
-
-class WorkflowMultiAccountTests(unittest.TestCase):
-    def setUp(self):
-        self.temporary = tempfile.TemporaryDirectory(prefix="workflow-multi-account-test-")
-        self.root = Path(self.temporary.name)
-        self.data_dir = self.root / "data"
-        self.output = self.root / "outputs"
-        self.account_store = AccountStore(self.data_dir)
-        self.account_store.register_login("acc1")
-        self.account_store.register_login("acc2")
-        self.account_store.set_active("acc1")
-
-        self.source = self.root / "source.png"
-        Image.new("RGB", (32, 24), "orange").save(self.source)
-        self.spec = {
-            "schema_version": 1, "name": "pipeline", "variables": {"subject": None},
-            "steps": [
-                {"id": "still", "type": "image", "prompt": "Draw {{subject}}", "references": ["source.png"]},
-                {"id": "motion", "type": "video", "prompt": "Animate {{subject}}", "references": [{"step": "still"}]},
-            ],
-        }
-        registry = WorkflowStore(self.root / "workflows")
-        registry.create("pipeline", self.spec, self.root)
-        self.definition = registry.load("pipeline")
-        self.video = video_fixture_bytes()
-        self.opened_profiles = []
-        self.calls = []
-        self.quota_fail_on = set()  # set of (step_id, account_name)
-
-        owner = self
-
-        def make_session(profile_dir, proxy=None):
-            resolved = Path(profile_dir).resolve()
-            owner.opened_profiles.append(resolved)
-            s = MagicMock()
-            s.__enter__.return_value = s
-            s.profile_dir = resolved
-            return s
-
-        class MultiAccountDriver:
-            def __init__(self, session, store):
-                self.store = store
-
-            def generate(self, task, timeout):
-                owner.calls.append((task["workflow_step"], task.get("account"), copy.deepcopy(task)))
-                if (task["workflow_step"], task.get("account")) in owner.quota_fail_on:
-                    task.update(status="quota_exceeded", chat_cleanup={"status": "deleted"})
-                    self.store.save(task)
-                    raise QuotaExceededError("Gemini 页面反馈：已达到生成上限",
-                                             reason="已达到生成上限", media_type=task["media_type"])
-                dest = self.store.path_for(task["id"]).parent / ("out.mp4" if task["media_type"] == "video" else "out.png")
-                if task["media_type"] == "video":
-                    dest.write_bytes(owner.video)
-                else:
-                    Image.new("RGB", (40, 30), "blue").save(dest)
-                files = [verify_media(dest, task["media_type"])]
-                task.update(status="succeeded", files=files, chat_cleanup={"status": "deleted"})
-                self.store.save(task)
-
-        self.session_factory = MagicMock(side_effect=make_session)
-        self.driver_factory = MagicMock(side_effect=MultiAccountDriver)
-        self.events = patch.object(workflow_runner, "emit")
-        self.emit = self.events.start()
-
-    def tearDown(self):
-        self.events.stop()
-        self.temporary.cleanup()
-
-    def _runner(self, *, allow_switch=True, account_name=None):
-        return WorkflowRunner(
-            self.definition, self.output, self.account_store.profile_dir("acc1"),
-            session_factory=self.session_factory, driver_factory=self.driver_factory,
-            account_store=self.account_store, account_name=account_name,
-            allow_account_switch=allow_switch,
-        )
-
-    def test_step1_quota_failover_switches_to_acc2_and_reuses_acc2_for_step2(self):
-        self.quota_fail_on = {("still", "acc1")}
-        result = self._runner().run({"subject": "cat"})
-        self.assertEqual(result["status"], "succeeded")
-        self.assertEqual([(step, acc) for step, acc, _ in self.calls],
-                         [("still", "acc1"), ("still", "acc2"), ("motion", "acc2")])
-        self.assertEqual(self.opened_profiles, [
-            self.account_store.profile_dir("acc1"),
-            self.account_store.profile_dir("acc2"),
-        ])
-        self.assertEqual(result["steps"][0]["account"], "acc2")
-        self.assertEqual(result["steps"][0]["attempts"][0]["account"], "acc1")
-        self.assertEqual(result["steps"][1]["account"], "acc2")
-
-    def test_step2_quota_failover_reuses_step1_local_image_without_rerunning_step1(self):
-        self.quota_fail_on = {("motion", "acc1")}
-        result = self._runner().run({"subject": "cat"})
-        self.assertEqual(result["status"], "succeeded")
-        self.assertEqual([(step, acc) for step, acc, _ in self.calls],
-                         [("still", "acc1"), ("motion", "acc1"), ("motion", "acc2")])
-        still_hash = result["steps"][0]["files"][0]["sha256"]
-        motion_acc2_task = self.calls[2][2]
-        self.assertEqual(motion_acc2_task["references"][0]["sha256"], still_hash)
-        self.assertEqual(result["steps"][0]["account"], "acc1")
-        self.assertEqual(result["steps"][1]["account"], "acc2")
-        self.assertEqual(result["steps"][1]["attempts"][0]["account"], "acc1")
-
-    def test_step2_preemptively_switches_when_current_account_video_quota_already_cooling_down(self):
-        self.account_store.mark_quota_exhausted("acc1", "video", "video limit reached", cooldown_seconds=3600)
-        self.account_store.set_active("acc1")
-        result = self._runner().run({"subject": "cat"})
-        self.assertEqual(result["status"], "succeeded")
-        # Step 1 uses acc1 (image OK), Step 2 switches straight to acc2 without trying video on acc1.
-        self.assertEqual([(step, acc) for step, acc, _ in self.calls],
-                         [("still", "acc1"), ("motion", "acc2")])
-
-    def test_workflow_preflight_rejects_when_all_accounts_in_cooldown_for_later_step(self):
-        self.account_store.mark_quota_exhausted("acc1", "video", "video limit reached", cooldown_seconds=3600)
-        self.account_store.mark_quota_exhausted("acc2", "video", "video limit reached", cooldown_seconds=3600)
-        runner = self._runner()
-        with self.assertRaises(AllAccountsQuotaExhaustedError):
-            runner.run({"subject": "cat"})
-        self.session_factory.assert_not_called()
-        self.driver_factory.assert_not_called()
-        self.assertIsNone(runner.last_record)
-        self.assertFalse(self.output.exists())
 
 
 if __name__ == "__main__":
