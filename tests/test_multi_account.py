@@ -590,6 +590,43 @@ class MultiAccountCLITests(unittest.TestCase):
         self.assertEqual(restored["attempts"][0]["chat_cleanup"]["status"], "deleted")
         self.assertNotIn("uncleaned_attempts", restored["chat_cleanup"])
 
+    def test_refusal_or_text_only_does_not_trigger_quota_cooldown_or_account_switch(self):
+        self.store.register_login("acc1")
+        self.store.register_login("acc2")
+        self.store.set_active("acc1")
+
+        for status, exc_cls, message in [
+            ("refused", gemini_web.MediaRefusedError, "Gemini 拒绝了本次图片生成请求：我只是一个语言模型"),
+            ("text_only", gemini_web.TextOnlyResponseError, "Gemini 仅返回了纯文本回复，未生成图片"),
+        ]:
+            with self.subTest(status=status):
+                class RefusingDriver:
+                    def __init__(self, session, store):
+                        self.store = store
+
+                    def generate(self, record, timeout):
+                        record.update(
+                            status=status,
+                            chat_url="https://gemini.google.com/app/refused-chat",
+                            chat_cleanup={"status": "deleted"},
+                            error=message,
+                        )
+                        self.store.save(record)
+                        raise exc_cls(message)
+
+                result, factory, _, events, _ = self.invoke(
+                    [*self.options, "image", "--prompt", "测试拒答"],
+                    driver_class=RefusingDriver,
+                )
+                self.assertEqual(result, 1)
+                self.assertEqual(factory.call_count, 1)
+                self.assertEqual(Path(factory.call_args.args[0]).name, "acc1")
+                self.assertEqual(self.store.candidate_accounts("image"), ["acc1", "acc2"])
+                run_id = [c.kwargs["run_id"] for c in events.call_args_list if c.args[0] == "run_created"][0]
+                saved = RunStore(self.output_dir).load(run_id)
+                self.assertEqual(saved["status"], status)
+                self.assertEqual(saved["chat_cleanup"]["status"], "deleted")
+
 
 if __name__ == "__main__":
     unittest.main()

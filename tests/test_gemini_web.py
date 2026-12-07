@@ -354,6 +354,176 @@ class GeminiWebTests(unittest.TestCase):
             self.driver._generated_images(set())
         self.page.expect_download.assert_not_called()
 
+    def test_refusal_classifier_matches_zh_en_and_excludes_quota_or_generating_status(self):
+        refusals = [
+            "我只是一个语言模型，无法为你提供这方面的帮助。",
+            "我只是一個語言模型，無法為你提供這方面的幫助。",
+            "作为一个大语言模型，我无法处理这项请求。",
+            "抱歉，我无法为你生成这类内容，它违反了安全政策。",
+            "I'm just a language model and can't help with that.",
+            "I'm a text-based AI, and that is outside of my capabilities.",
+            "Sorry, I cannot fulfill this request because it violates safety guidelines.",
+        ]
+        for text in refusals:
+            with self.subTest(refusal=text):
+                self.assertTrue(gemini_web.is_refusal_response(text))
+
+        non_refusals = [
+            "您已达到今日图片生成上限，请明天再试。",
+            "正在为你生成视频，这可能需要 2 分钟，请稍候...",
+            "好的，我来为你生成一张像素图。",
+            "文件大小超出限制，无法上传。",
+        ]
+        for text in non_refusals:
+            with self.subTest(non_refusal=text):
+                self.assertFalse(gemini_web.is_refusal_response(text))
+
+    def test_language_model_refusal_fails_fast_with_mode_and_preserves_refused_status(self):
+        self.owned_record()
+        self.record["media_type"] = "video"
+        self.record["video_mode"] = "prompt_request"
+        element = MagicMock()
+        element.is_visible.return_value = True
+        element.inner_text.return_value = "我只是一个语言模型，无法为你提供这方面的帮助。"
+        self.page.locator.return_value.all.return_value = [element]
+        self.page.locator.return_value.count.return_value = 0
+        with patch.object(self.driver, "_control", return_value=None):
+            with self.assertRaises(gemini_web.MediaRefusedError) as raised:
+                self.driver._wait_and_download(self.record, timeout=600, baseline=set())
+        self.assertIn("我只是一个语言模型", str(raised.exception))
+        self.assertIn("prompt_request", str(raised.exception))
+        restored = self.store.load(self.record["id"])
+        self.assertEqual(restored["status"], "refused")
+        self.assertEqual(restored["response_text"], "我只是一个语言模型，无法为你提供这方面的帮助。")
+        self.assertTrue(any(call.args[0] == "media_refused" for call in self.emit.call_args_list))
+
+    def test_streaming_refusal_waits_for_stop_to_clear_to_capture_full_message(self):
+        self.owned_record()
+        self.record["image_mode"] = "tools_image_mode"
+        element = MagicMock()
+        element.is_visible.return_value = True
+        texts = iter([
+            "我只是一个语言模型",
+            "我只是一个语言模型，无法为你提供这方面的帮助。",
+        ])
+        element.inner_text.side_effect = lambda: next(texts)
+        self.page.locator.return_value.all.return_value = [element]
+        self.page.locator.return_value.count.return_value = 0
+        stop_button = MagicMock()
+        with patch.object(self.driver, "_control", side_effect=[stop_button, None]), \
+             patch.object(gemini_web.time, "monotonic", side_effect=[0, 0, 1, 2]):
+            with self.assertRaises(gemini_web.MediaRefusedError) as raised:
+                self.driver._wait_and_download(self.record, timeout=300, baseline=set())
+        self.assertIn("无法为你提供这方面的帮助", str(raised.exception))
+        self.assertEqual(self.store.load(self.record["id"])["status"], "refused")
+
+    def _mock_text_only_scope(
+        self, text: str, *, has_action=True, has_spinner=False, video_count=0,
+        images=None, holders=None,
+    ):
+        scope = MagicMock()
+        scope.is_visible.return_value = True
+        scope.inner_text.return_value = text
+
+        spinner_loc = MagicMock()
+        if has_spinner:
+            spinner = MagicMock()
+            spinner.is_visible.return_value = True
+            spinner_loc.all.return_value = [spinner]
+        else:
+            spinner_loc.all.return_value = []
+
+        video_loc = MagicMock()
+        video_loc.count.return_value = video_count
+
+        holder_loc = MagicMock()
+        holder_loc.all.return_value = holders or []
+
+        img_loc = MagicMock()
+        img_loc.all.return_value = images or []
+
+        def scope_locator(selector):
+            if "progressbar" in selector:
+                return spinner_loc
+            if selector == "video":
+                return video_loc
+            if "generated-image" in selector:
+                return holder_loc
+            if selector == "img":
+                return img_loc
+            return MagicMock()
+
+        scope.locator.side_effect = scope_locator
+
+        responses = MagicMock()
+        responses.count.return_value = 1
+        responses.last = scope
+        self.page.locator.return_value = responses
+        action_button = MagicMock() if has_action else None
+        return scope, action_button
+
+    def test_completed_text_only_response_fails_fast_after_settle_window(self):
+        self.owned_record()
+        self.record["image_mode"] = "tools_image_mode"
+        _, action_button = self._mock_text_only_scope("请问您希望这个角色穿什么颜色的衣服？\n复制")
+
+        def control(pattern, scope=None):
+            if pattern is gemini_web.RESPONSE_ACTION:
+                return action_button
+            return None
+
+        # Calls to monotonic: deadline(0), loop1(0), text1(1), report1(1), next_report(1),
+        # loop2(5), text2(5), report2(5), loop3(10), text3(10) -> triggers fail-fast at t=10 (>= 8s, 3 polls).
+        times = [0, 0, 1, 1, 1, 5, 5, 5, 10, 10]
+        with patch.object(self.driver, "_blocked_reason", return_value=None), \
+             patch.object(self.driver, "_generated_images", return_value=[]), \
+             patch.object(self.driver, "_control", side_effect=control), \
+             patch.object(gemini_web.time, "monotonic", side_effect=times):
+            with self.assertRaises(gemini_web.TextOnlyResponseError) as raised:
+                self.driver._wait_and_download(self.record, timeout=300, baseline=set())
+        self.assertIn("请问您希望这个角色穿什么颜色的衣服", str(raised.exception))
+        restored = self.store.load(self.record["id"])
+        self.assertEqual(restored["status"], "text_only")
+        self.assertEqual(restored["response_text"], "请问您希望这个角色穿什么颜色的衣服？")
+        self.assertTrue(any(call.args[0] == "text_only_response" for call in self.emit.call_args_list))
+
+    def test_generating_status_or_pending_media_never_false_triggers_text_only(self):
+        pending_img = MagicMock()
+        pending_img.is_visible.return_value = True
+        pending_img.evaluate.return_value = {"src": "blob:new", "complete": False, "w": 0, "h": 0}
+
+        cases = [
+            ("generating_text", {"text": "正在为你生成视频，这可能需要 2 分钟，请稍候..."}),
+            ("intro_text", {"text": "好的，我来为你生成一张角色像素图。"}),
+            ("loading_spinner", {"text": "请等待处理", "has_spinner": True}),
+            ("pending_video", {"text": "视频准备中", "video_count": 1}),
+            ("pending_image", {"text": "图片卡片", "images": [pending_img]}),
+            ("no_action_bar", {"text": "请问您想画什么？", "has_action": False}),
+            ("only_toolbar_label", {"text": "复制\n好回答"}),
+        ]
+        for name, kwargs in cases:
+            with self.subTest(case=name):
+                _, action_button = self._mock_text_only_scope(**kwargs)
+                with patch.object(
+                    self.driver, "_control",
+                    side_effect=lambda pattern, scope=None: action_button if pattern is gemini_web.RESPONSE_ACTION else None,
+                ):
+                    self.assertIsNone(self.driver._completed_text_only_response(set(), is_video=True))
+
+    def test_refused_and_text_only_statuses_can_capture_chat_url_for_cleanup(self):
+        for status in ("refused", "text_only"):
+            with self.subTest(status=status):
+                record = self.store.create("画一只猫", self.root / "profile")
+                record.update(
+                    status=status,
+                    new_chat_verified=True,
+                    submitted_prompt="请生成一张图片，而不是文字说明：\n\n画一只猫",
+                )
+                self.page.url = "https://gemini.google.com/app/refusedchat123"
+                with patch.object(self.driver, "_prompt_matches", return_value=True):
+                    self.driver._remember_url(record)
+                self.assertEqual(record["chat_url"], "https://gemini.google.com/app/refusedchat123")
+
 
 if __name__ == "__main__":
     unittest.main()

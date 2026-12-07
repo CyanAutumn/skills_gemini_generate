@@ -66,6 +66,47 @@ BLOCKED = re.compile(
     r"(?:已达|达到|超出).{0,35}(?:上限|限额)|(?:次数|额度).{0,20}(?:用完|耗尽)|"
     r"(?:无法|不能|暂不支持).{0,15}(?:生成图片|生成图像|生成视频|制作视频)", re.I
 )
+REFUSAL = re.compile(
+    r"我只是(?:一个|一個|一名)?(?:大型?|人工智能|人工智慧|AI)?(?:语言|語言)模型|"
+    r"作为(?:一个|一個|一名)?(?:大型?|人工智能|人工智慧|AI)?(?:语言|語言)模型.{0,40}(?:无法|無法|不能|没办法|沒辦法|不支持|不支援|不便|暂无|暫無)|"
+    r"(?:无法|無法|不能|没办法|沒辦法|不便)(?:为你|為你|为您|為您|帮你|幫你|帮您|幫您)?(?:"
+    r"提供这方面的帮助|提供這方面的幫助|"
+    r"协助(?:你|您)?(?:处理|完成)?(?:这项|这个|此|该|這項|這個|該)?(?:请求|請求)|"
+    r"協助(?:你|您)?(?:處理|完成)?(?:這項|這個|此|該)?請求|"
+    r"(?:处理|處理|满足|滿足|完成)(?:这项|这个|此|该|這項|這個|該)?(?:请求|請求)|"
+    r"回答(?:这个|這個|此)(?:问题|問題)|"
+    r"生成(?:此类|这种|这类|该类|此類|這種|這類|該類))|"
+    r"(?:违反|違反|不符合|触犯|觸犯).{0,25}(?:政策|准则|準則|安全|规范|規範|条款|條款|指南)|"
+    r"(?:抱歉|对不起|對不起|很抱歉|不好意思).{0,25}(?:我)?(?:无法|無法|不能|没办法|沒辦法).{0,35}"
+    r"(?:提供|协助|協助|帮助|幫助|处理|處理|满足|滿足|完成|生成|制作|製作|创建|建立|绘制|繪製|画|畫)|"
+    r"i(?:'m| am) (?:just |only )?(?:a )?(?:text-based ai|(?:text-based |large )?(?:ai )?language model)|"
+    r"as an? (?:ai|large )?language model.{0,45}(?:can['’]?t|cannot|unable|not able)|"
+    r"(?:can['’]?t|cannot|unable to|not able to) (?:help|assist)(?: you)? with that|"
+    r"(?:outside|beyond) (?:of )?my capabilities|"
+    r"(?:can['’]?t|cannot|unable to) (?:fulfill|process|complete) (?:this|that|your) request|"
+    r"(?:sorry|apologize).{0,35}(?:can['’]?t|cannot|unable to).{0,40}(?:help|assist|generate|create|make|fulfill|process)|"
+    r"(?:violates?|against|goes against).{0,30}(?:polic(?:y|ies)|guidelines?|safety|terms)",
+    re.I,
+)
+GENERATING_STATUS = re.compile(
+    r"正在(?:为你|為你|为您|為您|帮你|幫你|帮您|幫您)?(?:生成|制作|製作|创建|建立|绘制|繪製|渲染|思考|处理|處理|加载|載入)|"
+    r"(?:即将|馬上|马上|现在|現在|来|來)?(?:为你|為你|为您|為您|帮你|幫你|帮您|幫您)(?:生成|制作|製作|创建|建立|绘制|繪製|渲染)|"
+    r"请稍[候等]|請稍[候等]|稍等片刻|可能需要.{0,12}(?:秒|分钟|分鐘)|"
+    r"\b(?:generating|creating|making|rendering|working on|loading|thinking)\b|"
+    r"\b(?:i(?:'ll| will) (?:generate|create|make))\b|"
+    r"just a (?:moment|sec|second)|take a (?:few )?(?:moments?|seconds?|minutes?)",
+    re.I,
+)
+RESPONSE_ACTION = re.compile(
+    r"^(Copy|Good response|Bad response|Thumbs up|Thumbs down|Regenerate|Redo|Retry|"
+    r"Share(?: and export)?|More(?: options)?|Listen|"
+    r"复制|複製|拷贝|拷貝|好回答|点赞|點讚|赞|讚|差评|差評|踩|点踩|點踩|重新生成|再试一次|再試一次|重試|"
+    r"分享(?:和导出)?|分享(?:與匯出)?|共享(?:和导出)?|更多(?:选项)?|更多選項|朗读|朗讀|收听|收聽|聽取)(\s.*)?$",
+    re.I,
+)
+REFUSAL_STREAM_GRACE_SECONDS = 6.0
+TEXT_ONLY_SETTLE_SECONDS = 8.0
+TEXT_ONLY_STABLE_POLLS = 3
 
 
 def is_quota_exceeded(text: str | None) -> bool:
@@ -74,11 +115,24 @@ def is_quota_exceeded(text: str | None) -> bool:
     return bool(QUOTA_EXCEEDED.search(text) and not NON_QUOTA_LIMIT.search(text))
 
 
+def is_refusal_response(text: str | None) -> bool:
+    if not text:
+        return False
+    return bool(REFUSAL.search(text) and not is_quota_exceeded(text) and not NON_QUOTA_LIMIT.search(text))
+
+
 def _safe_quota_text(text: str) -> str:
     redacted = redact(text)
     if redacted == "Google Account [redacted]":
         return "当前账号额度已达上限（原文含账号标识已脱敏）"
     return redacted
+
+
+def _safe_refusal_text(text: str) -> str:
+    redacted = redact(text)
+    if redacted == "Google Account [redacted]":
+        return "Gemini 拒绝了本次请求（原文含账号标识已脱敏）"
+    return redacted[:300]
 
 
 def _match_notice_text(text: str, *, quota_only: bool = False) -> tuple[str, str] | None:
@@ -98,10 +152,23 @@ def _match_notice_text(text: str, *, quota_only: bool = False) -> tuple[str, str
             return ("blocked", redact(line))
     if collapsed and BLOCKED.search(collapsed) and not NON_QUOTA_LIMIT.search(collapsed):
         return ("blocked", redact(collapsed))
+    for line in lines:
+        if is_refusal_response(line):
+            return ("refused", _safe_refusal_text(line))
+    if collapsed and is_refusal_response(collapsed):
+        return ("refused", _safe_refusal_text(collapsed))
     return None
 
 
 class GenerationTimeout(RuntimeError):
+    pass
+
+
+class MediaRefusedError(RuntimeError):
+    pass
+
+
+class TextOnlyResponseError(RuntimeError):
     pass
 
 
@@ -312,7 +379,10 @@ class GeminiImages:
         # Capture once, only after a verified fresh-chat submission. Never replace
         # the owned URL if somebody navigates to a different conversation.
         if (record.get("new_chat_verified") and not record.get("chat_url")
-                and record.get("status") in {"submitting", "submitted", "downloading", "download_failed", "timed_out", "blocked", "quota_exceeded"}
+                and record.get("status") in {
+                    "submitting", "submitted", "downloading", "download_failed",
+                    "timed_out", "blocked", "quota_exceeded", "refused", "text_only",
+                }
                 and self._is_chat_url(self.page.url) and self._prompt_matches(record)):
             record["chat_url"] = self.page.url
             self.store.save(record)
@@ -654,24 +724,104 @@ class GeminiImages:
                 return matched[1]
         if quota_only:
             return None
+        refused_match = None
         for text in texts:
             matched = _match_notice_text(text, quota_only=False)
             if matched:
-                self._last_block_kind = matched[0]
-                return matched[1]
+                if matched[0] == "blocked":
+                    self._last_block_kind = "blocked"
+                    return matched[1]
+                if matched[0] == "refused" and refused_match is None:
+                    refused_match = matched[1]
+        if refused_match is not None:
+            self._last_block_kind = "refused"
+            return refused_match
         return None
+
+    def _safe_media_candidates(self, baseline, is_video: bool):
+        responses = self.page.locator('model-response, [data-message-author-role="assistant"]')
+        count = responses.count()
+        if not isinstance(count, int) or count != 1:
+            return []
+        return self._generated_videos() if is_video else self._generated_images(baseline)
+
+    def _completed_text_only_response(self, baseline, is_video: bool) -> str | None:
+        """Detect a finished pure-text assistant reply with zero pending or rendered media."""
+        responses = self.page.locator('model-response, [data-message-author-role="assistant"]')
+        count = responses.count()
+        if not isinstance(count, int) or count != 1:
+            return None
+        scope = responses.last
+        if not scope.is_visible():
+            return None
+        busy = scope.locator(
+            '[role="progressbar"], [aria-busy="true"], mat-progress-spinner, mat-progress-bar'
+        )
+        if any(item.is_visible() for item in busy.all()):
+            return None
+        video_count = scope.locator("video").count()
+        if isinstance(video_count, int) and video_count > 0:
+            return None
+        holders = scope.locator('generated-image, single-image, video-player, video-container, canvas')
+        if any(item.is_visible() for item in holders.all()):
+            return None
+        for image in scope.locator("img").all():
+            if not image.is_visible():
+                continue
+            info = image.evaluate(
+                "e => ({src: e.currentSrc || e.src || '', complete: Boolean(e.complete), "
+                "w: e.naturalWidth || 0, h: e.naturalHeight || 0})"
+            )
+            if not isinstance(info, dict):
+                continue
+            if info.get("src") not in baseline and (
+                not info.get("complete") or (info.get("w", 0) >= 128 and info.get("h", 0) >= 128)
+            ):
+                return None
+        raw_text = scope.inner_text()
+        if not isinstance(raw_text, str):
+            return None
+        lines = [
+            line.strip() for line in raw_text.splitlines()
+            if line.strip() and not RESPONSE_ACTION.fullmatch(line.strip())
+        ]
+        collapsed = " ".join(lines)
+        if not collapsed or GENERATING_STATUS.search(collapsed):
+            return None
+        if self._control(RESPONSE_ACTION, scope) is None:
+            return None
+        return _safe_refusal_text(collapsed)
+
+    @staticmethod
+    def _format_non_media_error(record: dict, *, prefix: str, reason: str) -> str:
+        is_video = record.get("media_type") == "video"
+        mode = record.get("video_mode" if is_video else "image_mode")
+        mode_note = f"（模式={mode}）" if mode else ""
+        fallback_hint = (
+            "；当前未命中网页媒体工具入口，已回退为普通聊天模式，请检查账号权限或页面入口"
+            if mode == "prompt_request"
+            else ""
+        )
+        return f"{prefix}{mode_note}：{reason}{fallback_hint}"
 
     def _wait_and_download(self, record, timeout, baseline):
         deadline = time.monotonic() + timeout
         next_report = 0
         previous_source = None
         stable = 0
+        refusal_seen_at = None
+        text_only_text = None
+        text_only_since = None
+        text_only_polls = 0
         while time.monotonic() < deadline:
             self._remember_url(record)
             if self.session.auth_state() == "login_required":
                 raise LoginRequired("会话已失效；本任务停止，登录后可用 cleanup 补删任务聊天。")
             if record.get("chat_url") and not self._same_chat(self.page.url, record["chat_url"]):
                 raise RuntimeError("当前页面已离开本任务聊天，停止生成等待。")
+            is_video = record.get("media_type") == "video"
+            media_label = "视频" if is_video else "图片"
+            mode = record.get("video_mode" if is_video else "image_mode")
             self._last_block_kind = None
             blocked = self._blocked_reason()
             if blocked:
@@ -684,14 +834,52 @@ class GeminiImages:
                         reason=blocked,
                         media_type=record.get("media_type"),
                     )
-                record["status"] = "blocked"
-                record["error"] = blocked
-                self.store.save(record)
-                raise RuntimeError("Gemini 页面反馈：" + blocked)
-            is_video = record.get("media_type") == "video"
+                if self._last_block_kind == "refused":
+                    stopping = self._control(STOP)
+                    ready_media = self._safe_media_candidates(baseline, is_video)
+                    if not ready_media:
+                        if stopping is not None:
+                            now = time.monotonic()
+                            if refusal_seen_at is None:
+                                refusal_seen_at = now
+                            if now - refusal_seen_at < REFUSAL_STREAM_GRACE_SECONDS:
+                                self.page.wait_for_timeout(1000)
+                                continue
+                        message = self._format_non_media_error(
+                            record,
+                            prefix=f"Gemini 拒绝了本次{media_label}生成请求",
+                            reason=blocked,
+                        )
+                        record["status"] = "refused"
+                        record["response_text"] = blocked
+                        record["error"] = message
+                        self.store.save(record)
+                        emit(
+                            "media_refused",
+                            run_id=record["id"],
+                            media_type=record.get("media_type", "image"),
+                            mode=mode,
+                            reason=blocked,
+                        )
+                        raise MediaRefusedError(message)
+                else:
+                    message = self._format_non_media_error(
+                        record,
+                        prefix="Gemini 页面反馈",
+                        reason=blocked,
+                    ) if mode == "prompt_request" else "Gemini 页面反馈：" + blocked
+                    record["status"] = "blocked"
+                    record["error"] = blocked
+                    self.store.save(record)
+                    raise RuntimeError(message)
+            else:
+                refusal_seen_at = None
             candidates = self._generated_videos() if is_video else self._generated_images(baseline)
             stopping = self._control(STOP)
             if candidates and stopping is None:
+                text_only_text = None
+                text_only_since = None
+                text_only_polls = 0
                 source = candidates[0][1]
                 stable = stable + 1 if source == previous_source else 1
                 previous_source = source
@@ -700,6 +888,45 @@ class GeminiImages:
                     return
             else:
                 stable = 0
+                text_reply = (
+                    self._completed_text_only_response(baseline, is_video)
+                    if not candidates and stopping is None
+                    else None
+                )
+                if text_reply:
+                    now = time.monotonic()
+                    if text_reply == text_only_text:
+                        text_only_polls += 1
+                    else:
+                        text_only_text = text_reply
+                        text_only_since = now
+                        text_only_polls = 1
+                    if (
+                        text_only_polls >= TEXT_ONLY_STABLE_POLLS
+                        and text_only_since is not None
+                        and now - text_only_since >= TEXT_ONLY_SETTLE_SECONDS
+                    ):
+                        message = self._format_non_media_error(
+                            record,
+                            prefix=f"Gemini 仅返回了纯文本回复，未生成{media_label}",
+                            reason=text_only_text,
+                        )
+                        record["status"] = "text_only"
+                        record["response_text"] = text_only_text
+                        record["error"] = message
+                        self.store.save(record)
+                        emit(
+                            "text_only_response",
+                            run_id=record["id"],
+                            media_type=record.get("media_type", "image"),
+                            mode=mode,
+                            response_text=text_only_text,
+                        )
+                        raise TextOnlyResponseError(message)
+                else:
+                    text_only_text = None
+                    text_only_since = None
+                    text_only_polls = 0
             if time.monotonic() >= next_report:
                 emit("generating", run_id=record["id"], chat_url=record.get("chat_url"),
                      message="等待 Gemini 视频生成；不会重新提交提示词。" if is_video else "等待 Gemini 图片生成；不会重新提交提示词。")

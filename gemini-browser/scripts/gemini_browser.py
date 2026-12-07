@@ -323,7 +323,7 @@ def _reset_record_for_retry(record: dict, account_name: str, profile: Path) -> N
     record["submitted_prompt"] = None
     record["references_uploaded"] = False
     record["chat_cleanup"] = {"status": "pending"}
-    for key in ("error", "image_mode", "video_mode", "diagnostics"):
+    for key in ("error", "image_mode", "video_mode", "diagnostics", "response_text"):
         record.pop(key, None)
 
 
@@ -666,6 +666,7 @@ def main(argv=None):
         elif record and args.command in {"image", "video"} and record["status"] not in {
             "succeeded", "submitted", "submitting", "generating", "downloading",
             "download_failed", "timed_out", "blocked", "quota_exceeded",
+            "refused", "text_only",
         }:
             record["status"] = "waiting_for_login" if isinstance(exc, LoginRequired) else "failed_before_submit"
             record["error"] = redact(str(exc))[:1000]
