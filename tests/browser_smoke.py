@@ -421,6 +421,7 @@ def run_check():
                     if media_type == "video":
                         assert info["duration_seconds"] > 0 and info["decoded_frames"] == 12, info
                     chat_id = urlsplit(record["chat_url"]).path.rsplit("/", 1)[-1]
+                    assert fixture.submission_details[chat_id]["prompt"] == record["prompt"], fixture.submission_details[chat_id]
                     received = fixture.submission_details[chat_id]["references"]
                     assert received == ([reference_info["sha256"]] if with_reference else []), received
                     assert bool(record.get("references_uploaded")) == with_reference, record

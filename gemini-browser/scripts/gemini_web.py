@@ -463,6 +463,25 @@ class GeminiImages:
                 media_type=record.get("media_type"),
             )
 
+    def _ensure_normal_chat_mode(self):
+        for pattern in (
+            re.compile(r"取消选择.{0,3}视频|Deselect.{0,8}video", re.I),
+            re.compile(r"取消选择.{0,3}(?:图片|图像)|Deselect.{0,8}image", re.I),
+        ):
+            selected = self._control(pattern)
+            if selected is not None:
+                selected.click()
+                self.page.wait_for_timeout(300)
+        return "normal_chat"
+
+    def _input_prompt(self, editor, prompt: str):
+        keyboard = getattr(self.page, "keyboard", None)
+        if keyboard is not None and hasattr(keyboard, "insert_text"):
+            editor.click()
+            keyboard.insert_text(prompt)
+            return
+        editor.fill(prompt)
+
     def generate(self, record, timeout):
         failure = None
         try:
@@ -477,20 +496,17 @@ class GeminiImages:
             # keeps references when switching image/video tools, and readiness is
             # checked again before sending to catch a layout that clears them.
             self._upload_references(record)
-            mode = self._select_video_mode() if media_type == "video" else self._select_image_mode()
+            if record.get("no_tool"):
+                mode = self._ensure_normal_chat_mode()
+            else:
+                mode = self._select_video_mode() if media_type == "video" else self._select_image_mode()
             record["video_mode" if media_type == "video" else "image_mode"] = mode
             self._check_pre_submit_quota(record)
             if self.page.locator('user-query, model-response, [data-message-author-role]').count():
                 raise RuntimeError("切换生成模式后不是空白聊天，已停止提交。")
             editor = self._editor()
-            if media_type == "video":
-                instruction = "请基于上传的参考图片生成一段视频，而不是图片或文字说明："
-            elif record.get("references"):
-                instruction = "请根据上传的参考图片和以下要求生成一张图片，而不是文字说明："
-            else:
-                instruction = "请生成一张图片，而不是文字说明："
-            submitted_prompt = instruction + "\n\n" + record["prompt"]
-            editor.fill(submitted_prompt)
+            submitted_prompt = record["prompt"]
+            self._input_prompt(editor, submitted_prompt)
             baseline = self._image_sources()
             send = self._ready_send() if record.get("references") else self._control(SEND)
             # Save before the only non-idempotent UI action. Never auto-retry this action.

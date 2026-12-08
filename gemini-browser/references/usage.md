@@ -99,7 +99,7 @@ python gemini-browser/scripts/gemini_browser.py status --proxy http://127.0.0.1:
 python gemini-browser/scripts/gemini_browser.py image --prompt "生成一张水彩插画：一只橘猫坐在窗边，窗外是雨后的花园，柔和晨光，横向构图，无文字" --timeout 300
 ```
 
-较长提示词使用 UTF-8 文本文件，避免命令行转义改变内容；`--prompt` 与 `--prompt-file` 二选一。
+较长提示词使用 UTF-8 文本文件，避免命令行转义改变内容；`--prompt` 与 `--prompt-file` 二选一。工具会**原样提交**传入的提示词内容（不自动拼接前置指令，也不改写文件中的换行符或空白字符）；若希望跳过图片/视频工具菜单切换、在普通对话中直接发送附件与提示词，可附加 `--no-tool`。
 
 ```powershell
 python gemini-browser/scripts/gemini_browser.py image --prompt-file prompt.txt --output-dir outputs --timeout 300
@@ -153,7 +153,7 @@ python gemini-browser/scripts/gemini_browser.py cleanup RUN_ID
 - 等待人工操作：告诉用户浏览器中需要完成什么，并保留等待任务。
 - 登录失效：重新登录后补删原任务聊天，不恢复生成或下载。
 - 额度、账号或地区限制：在多账号池模式下，遇到页面明确提示图片或视频额度已用完会自动清理当前聊天并切换到下一个可用账号；全部账号额度耗尽、或遇到地区/账号权限不支持时说明页面实际反馈并停止，不假定固定每日次数。
-- 模型拒答或纯文本回复：若 Gemini 返回明确拒答（如“我只是一个语言模型，无法为你提供这方面的帮助”、政策/安全拦截）或回复已结束但仅含纯文本未生成媒体，工具会快速中止（`MediaRefusedError` / `TextOnlyResponseError`，状态 `refused` / `text_only`）并清理本次聊天，避免干等到 300/600 秒超时。这类失败不会触发账号额度冷却；报错中会附带当前生成模式（若为 `prompt_request` 说明未命中图片/视频工具入口），可据此排查入口权限或将提示词改写为更中性的美术描述后新开任务。
+- 模型拒答或纯文本回复：若 Gemini 返回明确拒答（如“我只是一个语言模型，无法为你提供这方面的帮助”、政策/安全拦截）或回复已结束但仅含纯文本未生成媒体，工具会快速中止（`MediaRefusedError` / `TextOnlyResponseError`，状态 `refused` / `text_only`）并清理本次聊天，避免干等到 300/600 秒超时。这类失败不会触发账号额度冷却；报错中会附带当前生成模式（若为 `prompt_request` 说明未命中图片/视频工具入口），可据此排查工具入口（如尝试 `--no-tool` 在普通对话中提交原样提示词）或由用户决定是否调整提示词，工具不会擅自改写提示词。
 - 已提交但超时：保留任务 ID 并核对清理状态，不盲目再次生成；清理失败时使用 `cleanup` 补删。
 - 多条模型回复或下载目标不唯一：停止自动下载并尝试清理该任务聊天，报告实际状态。
 - 页面入口变化：依据工具反馈检查实际入口；无法定位时报告阻塞位置，不假装已提交。

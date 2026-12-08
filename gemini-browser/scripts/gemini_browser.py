@@ -111,6 +111,8 @@ def parser_for_cli():
                                 help="生成等待秒数；登录等待另计")
         generation.add_argument("--save-as", type=Path, default=None,
                                 help="校验通过后另存为指定文件路径（如目标角色文件夹内），仍保留 outputs 任务记录")
+        generation.add_argument("--no-tool", action="store_true",
+                                help="不切换图片/视频工具入口，在普通对话中直接发送附件与原样提示词")
         add_switch_options(generation)
 
     result = commands.add_parser("result", help="仅校验已有任务的本地图片或视频，不打开浏览器")
@@ -620,9 +622,12 @@ def main(argv=None):
             args.save_as = args.save_as.expanduser().resolve()
             if args.save_as.exists() and args.save_as.is_dir():
                 parser.error(f"--save-as 不能指向已存在的目录：{args.save_as}")
-        prompt = args.prompt if args.prompt is not None else args.prompt_file.read_text(encoding="utf-8-sig")
-        prompt = prompt.strip()
-        if not prompt:
+        if args.prompt is not None:
+            prompt = args.prompt
+        else:
+            with args.prompt_file.open("r", encoding="utf-8-sig", newline="") as stream:
+                prompt = stream.read()
+        if not prompt.strip():
             parser.error("提示词不能为空")
         references = [verify_image(path.expanduser().resolve()) for path in args.reference]
         pinned = _pinned_account(args)
@@ -636,6 +641,8 @@ def main(argv=None):
         record["references"] = references
         record["media_type"] = args.command
         record["account"] = initial_account
+        if args.no_tool:
+            record["no_tool"] = True
         if args.save_as is not None:
             record["requested_save_as"] = str(args.save_as)
         store.save(record)

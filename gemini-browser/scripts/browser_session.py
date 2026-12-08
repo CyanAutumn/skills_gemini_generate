@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import time
@@ -46,13 +47,21 @@ class BrowserSession:
     def __enter__(self):
         self.lock.__enter__()
         try:
+            launch_kwargs = {
+                "headless": False,
+                "accept_downloads": True,
+                "proxy": self.proxy,
+                "args": ["--window-size=1400,1000"],
+            }
+            try:
+                params = inspect.signature(launch_persistent_context).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "humanize" in params:
+                launch_kwargs["humanize"] = True
             self.context = launch_persistent_context(
                 self.profile_dir,
-                headless=False,
-                viewport={"width": 1280, "height": 850},
-                accept_downloads=True,
-                proxy=self.proxy,
-                args=["--window-size=1400,1000"],
+                **launch_kwargs,
             )
             self.context.set_default_timeout(8000)
             self.page = next(

@@ -38,7 +38,7 @@ class GeminiWebTests(unittest.TestCase):
     def owned_record(self, *, status="submitted"):
         self.record.update(status=status, chat_url="https://gemini.google.com/app/chat123",
                            new_chat_verified=True, chat_policy="new_then_delete",
-                           submitted_prompt="请生成一张图片，而不是文字说明：\n\n画一只猫",
+                           submitted_prompt="画一只猫",
                            chat_cleanup={"status": "pending"})
         self.page.url = self.record["chat_url"]
         self.store.save(self.record)
@@ -177,7 +177,7 @@ class GeminiWebTests(unittest.TestCase):
 
     def test_login_loss_after_submission_without_url_still_requires_cleanup(self):
         self.record.update(status="submitted", new_chat_verified=True,
-                           submitted_prompt="请生成一张图片，而不是文字说明：\n\n画一只猫")
+                           submitted_prompt="画一只猫")
         self.page.url = "https://gemini.google.com/app"
         self.driver._record_error(self.record, gemini_web.LoginRequired("mock session expired"))
         with patch.object(self.driver, "_delete_task_chat") as delete:
@@ -517,12 +517,55 @@ class GeminiWebTests(unittest.TestCase):
                 record.update(
                     status=status,
                     new_chat_verified=True,
-                    submitted_prompt="请生成一张图片，而不是文字说明：\n\n画一只猫",
+                    submitted_prompt="画一只猫",
                 )
                 self.page.url = "https://gemini.google.com/app/refusedchat123"
                 with patch.object(self.driver, "_prompt_matches", return_value=True):
                     self.driver._remember_url(record)
                 self.assertEqual(record["chat_url"], "https://gemini.google.com/app/refusedchat123")
+
+    def test_prompt_is_submitted_verbatim_without_prefix(self):
+        raw_prompt = "第一行  \r\n\r\n第二行\r\n"
+        for media_type, has_ref in [("image", False), ("image", True), ("video", True)]:
+            with self.subTest(media_type=media_type, has_ref=has_ref):
+                self.page.keyboard.insert_text.reset_mock()
+                record = self.store.create(raw_prompt, self.root / "profile")
+                record["media_type"] = media_type
+                record["references"] = [{"path": "ref.png"}] if has_ref else []
+
+                def downloaded(rec, *_):
+                    rec.update(status="succeeded", files=[{"path": "out.bin"}])
+                    self.store.save(rec)
+
+                stack, stubs = self.generation_stubs(wait=downloaded)
+                with stack, \
+                     patch.object(self.driver, "_upload_references"), \
+                     patch.object(self.driver, "_select_video_mode", return_value="tools_video_mode"), \
+                     patch.object(self.driver, "_ready_send", return_value=stubs["send"]):
+                    self.driver.generate(record, timeout=1)
+                self.assertEqual(record["submitted_prompt"], raw_prompt)
+                self.page.keyboard.insert_text.assert_called_once_with(raw_prompt)
+                stubs["editor"].return_value.fill.assert_not_called()
+
+    def test_no_tool_mode_skips_media_tool_selection(self):
+        record = self.store.create("原样视频提示词", self.root / "profile")
+        record.update(media_type="video", references=[{"path": "ref.png"}], no_tool=True)
+
+        def downloaded(rec, *_):
+            rec.update(status="succeeded", files=[{"path": "video.mp4"}])
+            self.store.save(rec)
+
+        stack, stubs = self.generation_stubs(wait=downloaded)
+        with stack, \
+             patch.object(self.driver, "_upload_references"), \
+             patch.object(self.driver, "_select_video_mode") as select_video, \
+             patch.object(self.driver, "_ensure_normal_chat_mode", return_value="normal_chat") as normal_mode, \
+             patch.object(self.driver, "_ready_send", return_value=stubs["send"]):
+            self.driver.generate(record, timeout=1)
+        select_video.assert_not_called()
+        normal_mode.assert_called_once_with()
+        self.assertEqual(record["video_mode"], "normal_chat")
+        self.assertEqual(record["submitted_prompt"], "原样视频提示词")
 
 
 if __name__ == "__main__":

@@ -194,7 +194,7 @@ class QuotaDetectionTests(unittest.TestCase):
         element.inner_text.return_value = "您的 Google 账号 test@example.com 已达到今日图片生成上限"
         self.page.locator.return_value.all.return_value = [element]
         self.record.update(status="submitted", chat_url="https://gemini.google.com/app/chat123",
-                           new_chat_verified=True, submitted_prompt="请生成一张图片，而不是文字说明：\n\n画一只猫")
+                           new_chat_verified=True, submitted_prompt="画一只猫")
         self.page.url = self.record["chat_url"]
         with patch.object(gemini_web, "emit"):
             with self.assertRaises(QuotaExceededError) as raised:
@@ -230,7 +230,7 @@ class QuotaDetectionTests(unittest.TestCase):
         element.inner_text.return_value = "Image generation is not available in your region."
         self.page.locator.return_value.all.return_value = [element]
         self.record.update(status="submitted", chat_url="https://gemini.google.com/app/chat123",
-                           new_chat_verified=True, submitted_prompt="请生成一张图片，而不是文字说明：\n\n画一只猫")
+                           new_chat_verified=True, submitted_prompt="画一只猫")
         self.page.url = self.record["chat_url"]
         with patch.object(gemini_web, "emit"):
             with self.assertRaises(RuntimeError) as raised:
@@ -538,7 +538,7 @@ class MultiAccountCLITests(unittest.TestCase):
                         status="quota_exceeded",
                         chat_url="https://gemini.google.com/app/acc1-leftover",
                         new_chat_verified=True,
-                        submitted_prompt="请生成一张图片，而不是文字说明：\n\n猫",
+                        submitted_prompt="猫",
                         chat_cleanup={"status": "failed", "error": "network blip"},
                     )
                     self.store.save(record)

@@ -106,7 +106,7 @@ $cli = (Resolve-Path .\gemini-browser\scripts\gemini_browser.py).Path
 & $py $cli video --reference gemini-browser/examples/template-demo/sample.jpg --prompt "根据参考图生成产品展示视频：镜头缓慢推进，杯口热气轻轻上升，保持杯子外观与构图一致" --timeout 600 --save-as "outputs/cup.mp4"
 ```
 
-- 较长的提示词可保存为 UTF-8 文本文件，用 `--prompt-file` 替代 `--prompt`；两者二选一。
+- 较长的提示词可保存为 UTF-8 文本文件，用 `--prompt-file` 替代 `--prompt`；两者二选一。工具会**原样提交**提示词（不自动拼接前缀，也不改写换行或首尾空白）；需要跳过图片/视频工具菜单、直接在普通对话中发送附件与提示词时可附加 `--no-tool`。
 - `--save-as` 在 `outputs/<任务ID>/` 保留完整原件与任务记录的同时，校验后将成品原子写入目标路径；若图片目标扩展名与下载格式不同（例如 Gemini 返回 JPEG 而目标要求 `.png`），会自动无损转码并再次校验。
 - `image` 默认等待生成 300 秒，`video` 默认 600 秒，均可通过 `--timeout` 修改。该参数不是视频时长；连接、登录、上传、下载和清理耗时另计。视频入口、可用参考图数量、成片时长和额度以账号实际页面及下载结果为准。
 

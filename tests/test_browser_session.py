@@ -224,6 +224,30 @@ class BrowserSessionTests(unittest.TestCase):
         self.assertEqual(self.page.wait_for_timeout.call_count, 2)
         other.wait_for_timeout.assert_not_called()
 
+    def test_enter_omits_viewport_and_enables_humanize_when_supported(self):
+        context = MagicMock()
+        context.pages = [self.page]
+        captured = {}
+
+        def fake_launch(user_data_dir, *, headless=True, accept_downloads=False,
+                        proxy=None, args=None, humanize=False):
+            captured["user_data_dir"] = user_data_dir
+            captured["headless"] = headless
+            captured["accept_downloads"] = accept_downloads
+            captured["proxy"] = proxy
+            captured["args"] = args
+            captured["humanize"] = humanize
+            return context
+
+        with patch.object(browser_session, "launch_persistent_context", new=fake_launch):
+            with self.session:
+                pass
+        self.assertNotIn("viewport", captured)
+        self.assertTrue(captured["humanize"])
+        self.assertFalse(captured["headless"])
+        self.assertTrue(captured["accept_downloads"])
+        self.assertEqual(captured["args"], ["--window-size=1400,1000"])
+
 
 if __name__ == "__main__":
     unittest.main()

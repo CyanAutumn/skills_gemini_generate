@@ -504,6 +504,39 @@ class CLITests(unittest.TestCase):
         self.assertEqual(verified["sha256"], restored["files"][0]["sha256"])
         self.assertEqual(Path(restored["saved_as"]["path"]).resolve(), target_video.resolve())
 
+    def test_prompt_file_preserves_verbatim_crlf_and_whitespace(self):
+        raw_text = "  首行前导空格\r\n\r\n第二行正文  \r\n"
+        prompt_file = self.root / "raw_prompt.txt"
+        prompt_file.write_bytes(raw_text.encode("utf-8"))
+        result, _, driver, _ = self.invoke([
+            *self.options, "image", "--prompt-file", str(prompt_file),
+        ])
+        self.assertEqual(result, 0)
+        record, _ = driver.return_value.generate.call_args.args
+        self.assertEqual(record["prompt"], raw_text)
+        persisted = RunStore(self.output_dir).load(record["id"])
+        self.assertEqual(persisted["prompt"], raw_text)
+
+    def test_whitespace_only_prompt_file_is_rejected(self):
+        empty_file = self.root / "blank.txt"
+        empty_file.write_bytes(b"  \r\n\t \r\n")
+        with patch("sys.stderr", new=io.StringIO()):
+            with self.assertRaises(SystemExit) as raised:
+                self.invoke([*self.options, "image", "--prompt-file", str(empty_file)])
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_no_tool_flag_is_persisted_on_record(self):
+        reference = self.root / "ref.png"
+        Image.new("RGB", (32, 32), "lime").save(reference)
+        result, _, driver, _ = self.invoke([
+            *self.options, "video", "--reference", str(reference),
+            "--prompt", "原样提示词 ", "--no-tool",
+        ])
+        self.assertEqual(result, 0)
+        record, _ = driver.return_value.generate.call_args.args
+        self.assertTrue(record.get("no_tool"))
+        self.assertEqual(record["prompt"], "原样提示词 ")
+
 
 if __name__ == "__main__":
     unittest.main()
