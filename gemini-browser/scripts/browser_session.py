@@ -6,7 +6,7 @@ import inspect
 import json
 import re
 import time
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -98,6 +98,23 @@ class BrowserSession:
     def navigate(self, url=GEMINI_URL):
         self.page.goto(url, wait_until="domcontentloaded", timeout=60000)
 
+    @contextmanager
+    def fresh_page(self):
+        """Temporarily switch to a fresh tab in this context and close it on exit."""
+        if self.context is None:
+            yield self.page
+            return
+        previous = self.page
+        tab = self.context.new_page()
+        self.page = tab
+        try:
+            yield tab
+        finally:
+            self.page = previous
+            with suppress(Exception):
+                if not tab.is_closed():
+                    tab.close()
+
     def _visible(self, locator) -> bool:
         return any(el.is_visible() for el in locator.all())
 
@@ -174,7 +191,7 @@ class BrowserSession:
                     payload["message"] = f"请在已打开的 CloakBrowser 窗口中完成账号 {self.account_name} 的 Google 登录和验证；成功后脚本自动继续。"
                 emit("waiting_for_login", **payload)
                 notified = True
-            self.page.wait_for_timeout(1500)
+            self.page.wait_for_timeout(500 if state == "loading" else 1500)
         raise LoginRequired("等待登录超时。登录进度保留在专用浏览器目录中，可重新运行 login。")
 
     def snapshot(self) -> dict:

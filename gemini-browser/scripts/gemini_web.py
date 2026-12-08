@@ -4,14 +4,14 @@ from __future__ import annotations
 
 import re
 import time
-from contextlib import suppress
+from contextlib import contextmanager, nullcontext, suppress
 from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 
 from playwright.sync_api import TimeoutError as BrowserTimeoutError
 
 from account_store import QuotaExceededError
-from browser_session import GEMINI_URL, LoginRequired, emit, redact
+from browser_session import BrowserSession, GEMINI_URL, LoginRequired, emit, redact
 from local_state import utc_now, verify_image, verify_video
 
 IMAGE_MODE = re.compile(
@@ -30,8 +30,48 @@ CHAT_MENU = re.compile(r"打开对话操作菜单|開啟對話操作選單|Open 
 DELETE = re.compile(r"^(Delete(?: chat| conversation)?|删除(?:对话|聊天)?|刪除(?:對話|聊天)?)$", re.I)
 MORE = re.compile(r"more|更多选项|更多選項|更多", re.I)
 MISSING_CHAT = re.compile(
-    r"(?:对话|聊天|對話|conversation|chat).{0,100}(?:不存在|已被删除|已刪除|does(?:n['’]t| not) exist|has been deleted|not found)", re.I
+    r"(?:对话|聊天|對話|conversation|chat).{0,100}(?:不存在|已被删除|已刪除|does(?:n['’]t| not) exist|has been deleted|not found)|"
+    r"(?:找不到|无法找到|無法找到).{0,20}(?:对话|聊天|對話)|"
+    r"(?:can['’]?t|cannot|unable to) find.{0,30}(?:conversation|chat)",
+    re.I,
 )
+MISSING_CHAT_NOTICE_SELECTOR = '[role="alert"], [role="status"], mat-snack-bar-container, .mdc-snackbar'
+MISSING_CHAT_OBSERVER_SCRIPT = """
+(() => {
+    if (window.__geminiMissingNoticeObserverInstalled) {
+        return;
+    }
+    window.__geminiMissingNoticeObserverInstalled = true;
+    window.__geminiMissingNotices = [];
+    const selector = '[role="alert"], [role="status"], mat-snack-bar-container, .mdc-snackbar, [aria-live]';
+    const excluded = 'user-query, model-response, [data-message-author-role]';
+    const collect = () => {
+        for (const el of document.querySelectorAll(selector)) {
+            if (el.closest(excluded)) {
+                continue;
+            }
+            const text = (el.textContent || '').trim();
+            if (text && text.length <= 300 && !window.__geminiMissingNotices.includes(text)) {
+                if (window.__geminiMissingNotices.length < 50) {
+                    window.__geminiMissingNotices.push(text);
+                }
+            }
+        }
+    };
+    const observer = new MutationObserver(collect);
+    const start = () => {
+        collect();
+        if (document.documentElement) {
+            observer.observe(document.documentElement, {childList: true, subtree: true, characterData: true});
+        }
+    };
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', start, {once: true});
+    } else {
+        start();
+    }
+})();
+"""
 NON_QUOTA_LIMIT = re.compile(
     r"file size|maximum size|size limit|character limit|prompt length|too long|"
     r"too many files|attachment limit|max(?:imum)? \d+ (?:files?|images?)|"
@@ -181,6 +221,7 @@ class GeminiImages:
         self.session = session
         self.store = store
         self.page = session.page
+        self._notice_observer_targets: set[int] = set()
 
     def _first_visible(self, locator):
         for item in locator.all():
@@ -620,52 +661,99 @@ class GeminiImages:
             container = container.locator("..")
         raise ChatCleanupError("没有找到本任务聊天的菜单按钮。")
 
+    def _arm_missing_chat_observer(self):
+        # Gemini's missing-chat snackbar auto-dismisses in ~4 seconds and often
+        # renders during page.goto() or ensure_login() before polling starts.
+        # Record transient notices for this navigation without relaxing proof.
+        target = getattr(self.session, "context", None)
+        if target is None or not hasattr(target, "add_init_script"):
+            target = self.page
+        if target is not None and hasattr(target, "add_init_script"):
+            target_id = id(target)
+            if target_id not in self._notice_observer_targets:
+                with suppress(Exception):
+                    target.add_init_script(MISSING_CHAT_OBSERVER_SCRIPT)
+                    self._notice_observer_targets.add(target_id)
+        if self.page is not None and hasattr(self.page, "evaluate"):
+            with suppress(Exception):
+                self.page.evaluate("() => { window.__geminiMissingNotices = []; }")
+
+    @contextmanager
+    def _fresh_check_page(self):
+        # Revisiting a deleted chat from an already-loaded Gemini /app tab can
+        # trigger a silent SPA redirect back to /app without showing the
+        # missing-chat snackbar. A fresh tab in the same authenticated context
+        # performs a cold load so Gemini consistently displays the explicit
+        # missing-chat notice.
+        if isinstance(self.session, BrowserSession) and self.session.context is not None:
+            previous_page = self.page
+            with self.session.fresh_page() as tab:
+                self.page = tab
+                try:
+                    yield tab
+                finally:
+                    self.page = previous_page
+            return
+        yield self.page
+
     def _delete_task_chat(self, record):
-        if not self._same_chat(self.page.url, record["chat_url"]):
-            self.session.navigate(record["chat_url"])
-        self.session.ensure_login(60)
-        self.page = self.session.page
-        # Give a newly opened chat time to render its own header controls.
-        self._editor()
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            missing = self._missing_chat_notice()
-            if missing and not self.page.locator('user-query, [data-message-author-role="user"]').count():
+        use_fresh = not self._same_chat(self.page.url, record["chat_url"])
+        with self._fresh_check_page() if use_fresh else nullcontext():
+            if use_fresh:
+                self._arm_missing_chat_observer()
+                self.session.navigate(record["chat_url"])
+            self.session.ensure_login(60)
+            self.page = self.session.page
+            if self._missing_chat_notice() and not self.page.locator('user-query, [data-message-author-role="user"]').count():
                 return {"evidence": "chat_not_found", "already_absent": True}
-            if self._same_chat(self.page.url, record["chat_url"]) and self._prompt_matches(record):
-                break
-            self.page.wait_for_timeout(500)
-        else:
-            raise ChatCleanupError("未能确认任务聊天已加载或已不存在，拒绝删除其他聊天。")
-        self._validate_task_chat(record)
-        self._open_chat_menu(record)
-        menus = self.page.get_by_role("menu")
-        menus.last.wait_for(state="visible", timeout=10000)
-        delete = self._control(DELETE, menus.last)
-        if delete is None:
-            raise ChatCleanupError("本任务菜单没有删除入口，账号可能不支持删除。")
-        delete.click()
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
-            dialogs = [d for d in self.page.get_by_role("dialog").all() if d.is_visible()]
-            if dialogs:
-                if len(dialogs) != 1:
-                    raise ChatCleanupError("删除确认窗口不唯一，已停止。")
-                confirm = self._control(DELETE, dialogs[0])
-                if confirm is None:
-                    raise ChatCleanupError("未找到当前聊天的删除确认按钮。")
-                confirm.click()
-                break
-            if not self._same_chat(self.page.url, record["chat_url"]):
-                break
-            self.page.wait_for_timeout(250)
-        return self._verify_chat_deleted(record)
+            # Give a newly opened chat time to render its own header controls.
+            self._editor()
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                missing = self._missing_chat_notice()
+                if missing and not self.page.locator('user-query, [data-message-author-role="user"]').count():
+                    return {"evidence": "chat_not_found", "already_absent": True}
+                if self._same_chat(self.page.url, record["chat_url"]) and self._prompt_matches(record):
+                    break
+                self.page.wait_for_timeout(500)
+            else:
+                raise ChatCleanupError("未能确认任务聊天已加载或已不存在，拒绝删除其他聊天。")
+            self._validate_task_chat(record)
+            self._open_chat_menu(record)
+            menus = self.page.get_by_role("menu")
+            menus.last.wait_for(state="visible", timeout=10000)
+            delete = self._control(DELETE, menus.last)
+            if delete is None:
+                raise ChatCleanupError("本任务菜单没有删除入口，账号可能不支持删除。")
+            delete.click()
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                dialogs = [d for d in self.page.get_by_role("dialog").all() if d.is_visible()]
+                if dialogs:
+                    if len(dialogs) != 1:
+                        raise ChatCleanupError("删除确认窗口不唯一，已停止。")
+                    confirm = self._control(DELETE, dialogs[0])
+                    if confirm is None:
+                        raise ChatCleanupError("未找到当前聊天的删除确认按钮。")
+                    confirm.click()
+                    break
+                if not self._same_chat(self.page.url, record["chat_url"]):
+                    break
+                self.page.wait_for_timeout(250)
+            return self._verify_chat_deleted(record)
 
     def _missing_chat_notice(self):
-        notices = self.page.locator('[role="alert"], [role="status"], mat-snack-bar-container')
+        notices = self.page.locator(MISSING_CHAT_NOTICE_SELECTOR)
         for notice in notices.all():
             if notice.is_visible() and MISSING_CHAT.search(notice.inner_text()):
                 return True
+        if hasattr(self.page, "evaluate"):
+            with suppress(Exception):
+                observed = self.page.evaluate("() => window.__geminiMissingNotices || []")
+                if isinstance(observed, list) and any(
+                    isinstance(text, str) and MISSING_CHAT.search(text) for text in observed
+                ):
+                    return True
         return False
 
     def _verify_chat_deleted(self, record):
@@ -678,16 +766,18 @@ class GeminiImages:
             raise ChatCleanupError("删除后仍停留在任务聊天，尚未确认清理成功。")
         # Revisit only to verify absence, never to continue or generate. A hidden
         # sidebar, delayed history or pagination is not evidence of deletion.
-        self.session.navigate(record["chat_url"])
-        self.session.ensure_login(60)
-        self.page = self.session.page
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            if self._missing_chat_notice() and not self.page.locator('user-query, [data-message-author-role="user"]').count():
-                return {"evidence": "chat_not_found"}
-            if self._prompt_matches(record):
-                raise ChatCleanupError("删除后仍能打开本任务聊天，未确认清理成功。")
-            self.page.wait_for_timeout(500)
+        with self._fresh_check_page():
+            self._arm_missing_chat_observer()
+            self.session.navigate(record["chat_url"])
+            self.session.ensure_login(60)
+            self.page = self.session.page
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                if self._missing_chat_notice() and not self.page.locator('user-query, [data-message-author-role="user"]').count():
+                    return {"evidence": "chat_not_found"}
+                if self._prompt_matches(record):
+                    raise ChatCleanupError("删除后仍能打开本任务聊天，未确认清理成功。")
+                self.page.wait_for_timeout(500)
         raise ChatCleanupError("没有取得网页明确的聊天不存在提示，不能确认删除成功。")
 
     def _generated_images(self, baseline):

@@ -567,6 +567,81 @@ class GeminiWebTests(unittest.TestCase):
         self.assertEqual(record["video_mode"], "normal_chat")
         self.assertEqual(record["submitted_prompt"], "原样视频提示词")
 
+    def test_verify_chat_deleted_accepts_transient_observed_missing_notice(self):
+        self.owned_record(status="succeeded")
+        self.page.url = "https://gemini.google.com/app"
+        self.page.locator.return_value.all.return_value = []
+        self.page.locator.return_value.count.return_value = 0
+        self.session.context = MagicMock()
+        events = []
+
+        def record_init_script(script):
+            events.append("init_script")
+            self.assertIn("__geminiMissingNotices", script)
+
+        def record_navigate(url):
+            events.append(("navigate", url))
+
+        self.session.context.add_init_script.side_effect = record_init_script
+        self.session.navigate.side_effect = record_navigate
+        self.page.evaluate.side_effect = lambda script: (
+            None if "= []" in script else ["无法加载此对话。对话不存在或已被删除。"]
+        )
+        with patch.object(self.driver, "_prompt_matches", return_value=False):
+            evidence = self.driver._verify_chat_deleted(self.record)
+        self.assertEqual(evidence, {"evidence": "chat_not_found"})
+        self.assertEqual(events, ["init_script", ("navigate", self.record["chat_url"])])
+
+    def test_delete_task_chat_detects_already_absent_from_observed_notice_before_editor(self):
+        self.owned_record(status="succeeded")
+        self.page.url = "https://gemini.google.com/app"
+        self.page.locator.return_value.all.return_value = []
+        self.page.locator.return_value.count.return_value = 0
+        self.page.evaluate.side_effect = lambda script: (
+            None if "= []" in script else ["Conversation doesn't exist or has been deleted."]
+        )
+        with patch.object(self.driver, "_editor") as editor:
+            evidence = self.driver._delete_task_chat(self.record)
+        self.assertEqual(evidence, {"evidence": "chat_not_found", "already_absent": True})
+        editor.assert_not_called()
+
+    def test_unrelated_observed_notices_do_not_satisfy_missing_chat_check(self):
+        self.page.locator.return_value.all.return_value = []
+        self.page.evaluate.return_value = ["已复制链接", "对话已更新"]
+        self.assertFalse(self.driver._missing_chat_notice())
+
+    def test_verify_chat_deleted_uses_fresh_tab_with_real_browser_session(self):
+        import browser_session
+
+        session = browser_session.BrowserSession(self.root / "profile")
+        original_page = MagicMock()
+        original_page.url = "https://gemini.google.com/app"
+        fresh_tab = MagicMock()
+        fresh_tab.url = "https://gemini.google.com/app"
+        fresh_tab.is_closed.return_value = False
+        fresh_tab.locator.return_value.all.return_value = []
+        fresh_tab.locator.return_value.count.return_value = 0
+        fresh_tab.evaluate.side_effect = lambda script: (
+            None if "= []" in script else ["无法加载此对话。对话不存在或已被删除。"]
+        )
+        session.page = original_page
+        session.context = MagicMock()
+        session.context.new_page.return_value = fresh_tab
+        driver = gemini_web.GeminiImages(session, self.store)
+        self.owned_record(status="succeeded")
+        with patch.object(session, "navigate") as navigate, \
+             patch.object(session, "ensure_login", return_value=True) as ensure_login, \
+             patch.object(driver, "_prompt_matches", return_value=False):
+            evidence = driver._verify_chat_deleted(self.record)
+        self.assertEqual(evidence, {"evidence": "chat_not_found"})
+        session.context.new_page.assert_called_once()
+        session.context.add_init_script.assert_called_once()
+        navigate.assert_called_once_with(self.record["chat_url"])
+        ensure_login.assert_called_once_with(60)
+        fresh_tab.close.assert_called_once()
+        self.assertIs(session.page, original_page)
+        self.assertIs(driver.page, original_page)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -248,6 +248,17 @@ class BrowserSessionTests(unittest.TestCase):
         self.assertTrue(captured["accept_downloads"])
         self.assertEqual(captured["args"], ["--window-size=1400,1000"])
 
+    def test_fresh_page_opens_and_closes_temporary_tab_and_restores_previous_page(self):
+        tab = MagicMock()
+        tab.is_closed.return_value = False
+        self.session.context = MagicMock()
+        self.session.context.new_page.return_value = tab
+        with self.session.fresh_page() as active:
+            self.assertIs(active, tab)
+            self.assertIs(self.session.page, tab)
+        self.assertIs(self.session.page, self.page)
+        tab.close.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
