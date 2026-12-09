@@ -88,6 +88,7 @@ QUOTA_EXCEEDED = re.compile(
     r"(?:daily |monthly |generation |usage |image |video )?limit.{0,45}(?:try again|reset|tomorrow|later|upgrade)|"
     r"try again tomorrow|come back tomorrow|"
     r"you can (?:create|generate) more (?:images|videos) (?:after|at|tomorrow|on)|"
+    r"(?:once|when|after) your (?:image |video |daily |monthly |usage )?(?:limit|quota|credits?) resets?|"
     r"too many (?:image |video )?(?:requests|generations)|"
     r"(?:已达|达到|已达到|已達|達到|超出|超过|超過).{0,40}(?:上限|限额|限額|额度|額度|配额|配額)|"
     r"(?:次数|次數|额度|額度|配额|配額|生成次数|生成次數|点数|點數|积分|積分|用量).{0,25}"
@@ -95,6 +96,8 @@ QUOTA_EXCEEDED = re.compile(
     r"(?:没有|沒有|无|無)(?:更多|剩余|剩餘).{0,20}(?:次数|次數|额度|額度|配额|配額|生成次数|生成次數|点数|點數)|"
     r"(?:今日|今天|当日|當日|本月).{0,25}(?:生成|图片|圖片|图像|圖像|视频|視頻|影片).{0,25}(?:上限|限额|限額|已满|已滿|用完)|"
     r"(?:明天|明日|次日).{0,10}(?:再试|再試|重试|重試)|"
+    r"(?:一旦|待|等).{0,15}(?:额度|額度|限额|限額|配额|配額|用量|次数|次數).{0,8}(?:重置|重設|恢复|恢復)|"
+    r"(?:额度|額度|限额|限額|配额|配額|用量|次数|次數).{0,10}(?:重置|重設|恢复|恢復).{0,25}(?:就可以|即可|才能|再|继续|繼續|创建|建立|生成|制作|製作)|"
     r"(?:额度|額度|限额|限額|上限|次数|次數).{0,20}(?:将于|將於|将在|將在).{0,30}(?:重置|重設|恢复|恢復)",
     re.I,
 )
@@ -743,16 +746,23 @@ class GeminiImages:
             return self._verify_chat_deleted(record)
 
     def _missing_chat_notice(self):
-        notices = self.page.locator(MISSING_CHAT_NOTICE_SELECTOR)
-        for notice in notices.all():
-            if notice.is_visible() and MISSING_CHAT.search(notice.inner_text()):
-                return True
         if hasattr(self.page, "evaluate"):
             with suppress(Exception):
                 observed = self.page.evaluate("() => window.__geminiMissingNotices || []")
                 if isinstance(observed, list) and any(
                     isinstance(text, str) and MISSING_CHAT.search(text) for text in observed
                 ):
+                    return True
+        notices = self.page.locator(MISSING_CHAT_NOTICE_SELECTOR)
+        for notice in notices.all():
+            with suppress(Exception):
+                if not notice.is_visible():
+                    continue
+                try:
+                    text = notice.inner_text(timeout=1000)
+                except TypeError:
+                    text = notice.inner_text()
+                if MISSING_CHAT.search(text):
                     return True
         return False
 

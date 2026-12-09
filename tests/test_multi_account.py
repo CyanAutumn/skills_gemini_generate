@@ -171,6 +171,9 @@ class QuotaDetectionTests(unittest.TestCase):
             "当前账号视频生成额度已用完，将于 2 小时后重置。",
             "今日生成次數已耗盡，明日再試。",
             "配额不足，无法继续生成。",
+            "一旦您的额度重置，我就可以创建更多视频。请在“设置”中查看您的使用情况。",
+            "Once your limit resets, I can create more videos. Check your usage in Settings.",
+            "等您的額度重設後，即可繼續建立更多影片。",
         ]
         for message in quota_messages:
             with self.subTest(message=message):

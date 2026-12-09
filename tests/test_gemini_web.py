@@ -642,6 +642,27 @@ class GeminiWebTests(unittest.TestCase):
         self.assertIs(session.page, original_page)
         self.assertIs(driver.page, original_page)
 
+    def test_missing_chat_notice_ignores_detaching_snackbar_timeout(self):
+        vanishing = MagicMock()
+        vanishing.is_visible.return_value = True
+        vanishing.inner_text.side_effect = gemini_web.BrowserTimeoutError("Timeout 1000ms exceeded")
+        matching = MagicMock()
+        matching.is_visible.return_value = True
+        matching.inner_text.return_value = "无法加载此对话。对话不存在或已被删除。"
+        self.page.evaluate.return_value = []
+        self.page.locator.return_value.all.return_value = [vanishing, matching]
+        self.assertTrue(self.driver._missing_chat_notice())
+        vanishing.inner_text.assert_called_once_with(timeout=1000)
+
+    def test_missing_chat_notice_prefers_observed_notices_over_live_dom_timeout(self):
+        vanishing = MagicMock()
+        vanishing.is_visible.return_value = True
+        vanishing.inner_text.side_effect = gemini_web.BrowserTimeoutError("Timeout 1000ms exceeded")
+        self.page.evaluate.return_value = ["无法加载此对话。对话不存在或已被删除。"]
+        self.page.locator.return_value.all.return_value = [vanishing]
+        self.assertTrue(self.driver._missing_chat_notice())
+        vanishing.inner_text.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
